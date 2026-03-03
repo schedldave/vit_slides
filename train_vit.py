@@ -290,11 +290,36 @@ def get_eval_transform(img_size: int = 100) -> transforms.Compose:
     ])
 
 
+def _filter_to_classes(
+    dataset: datasets.ImageFolder,
+    class_names: list[str],
+) -> datasets.ImageFolder:
+    """Filter an ImageFolder in-place to keep only *class_names*."""
+    name_to_idx = {name: idx for idx, name in enumerate(class_names)}
+    old_to_new = {}
+    for old_idx, old_name in enumerate(dataset.classes):
+        if old_name in name_to_idx:
+            old_to_new[old_idx] = name_to_idx[old_name]
+
+    filtered_samples = [
+        (path, old_to_new[label])
+        for path, label in dataset.samples
+        if label in old_to_new
+    ]
+    dataset.samples = filtered_samples
+    dataset.targets = [s[1] for s in filtered_samples]
+    dataset.imgs = filtered_samples
+    dataset.classes = class_names
+    dataset.class_to_idx = name_to_idx
+    return dataset
+
+
 def build_dataloaders(
     data_dir: str,
     batch_size: int = 128,
     img_size: int = 100,
     num_workers: int = 4,
+    subset_classes: list[str] | None = None,
 ) -> Tuple[DataLoader, DataLoader, datasets.ImageFolder, datasets.ImageFolder]:
     """Build contrastive training loader and plain evaluation loaders."""
     train_path = os.path.join(data_dir, "Training")
@@ -304,14 +329,25 @@ def build_dataloaders(
     eval_tf = get_eval_transform(img_size)
 
     train_base = datasets.ImageFolder(train_path, transform=None)
+    train_eval_ds = datasets.ImageFolder(train_path, transform=eval_tf)
+    test_eval_ds = datasets.ImageFolder(test_path, transform=eval_tf)
+
+    if subset_classes is not None:
+        train_base = _filter_to_classes(train_base, subset_classes)
+        train_eval_ds = _filter_to_classes(train_eval_ds, subset_classes)
+        test_eval_ds = _filter_to_classes(test_eval_ds, subset_classes)
+        print(f"[data] Using subset of {len(subset_classes)} classes: "
+              f"{subset_classes}")
+
     train_contrastive = ContrastiveDataset(train_base, contrastive_tf)
     train_loader = DataLoader(
         train_contrastive, batch_size=batch_size, shuffle=True,
         num_workers=num_workers, pin_memory=True, drop_last=True,
     )
 
-    train_eval_ds = datasets.ImageFolder(train_path, transform=eval_tf)
-    test_eval_ds = datasets.ImageFolder(test_path, transform=eval_tf)
+    print(f"[data] Train: {len(train_base)} images, "
+          f"Test: {len(test_eval_ds)} images, "
+          f"Classes: {len(train_base.classes)}")
 
     return train_loader, None, train_eval_ds, test_eval_ds
 
@@ -364,9 +400,10 @@ def train(args: argparse.Namespace) -> None:
 
     clone_fruits360(args.data_dir)
 
+    subset = args.subset_classes if args.subset_classes else None
     train_loader, _, train_eval_ds, test_eval_ds = build_dataloaders(
         args.data_dir, args.batch_size, img_size=100,
-        num_workers=args.num_workers,
+        num_workers=args.num_workers, subset_classes=subset,
     )
 
     model = VisionTransformer(
@@ -412,6 +449,7 @@ def train(args: argparse.Namespace) -> None:
         "model_state_dict": model.state_dict(),
         "losses": loss_history,
         "epoch": args.epochs,
+        "class_names": train_eval_ds.classes,
         "config": {
             "img_size": 100,
             "patch_size": args.patch_size,
@@ -481,8 +519,7 @@ def linear_probe(
     max_iter: int = 1000,
 ) -> float:
     """Fit a logistic-regression classifier and return test accuracy."""
-    clf = LogisticRegression(max_iter=max_iter, solver="lbfgs",
-                             multi_class="multinomial", n_jobs=-1)
+    clf = LogisticRegression(max_iter=max_iter, solver="lbfgs", n_jobs=-1)
     clf.fit(train_features, train_labels)
     return float(clf.score(test_features, test_labels))
 
@@ -567,6 +604,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--num-layers", type=int, default=6)
     parser.add_argument("--mlp-ratio", type=float, default=4.0)
     parser.add_argument("--proj-dim", type=int, default=128)
+
+    # Data subset
+    parser.add_argument(
+        "--subset-classes", type=str, nargs="+", default=None,
+        help="Limit training to these class names (folder names in Training/)",
+    )
 
     # Paths
     parser.add_argument("--data-dir", type=str, default="data")
