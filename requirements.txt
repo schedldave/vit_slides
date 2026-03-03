@@ -1,0 +1,11 @@
+torch
+torchvision
+matplotlib
+numpy
+Pillow
+scikit-learn
+tqdm
+jupyter
+nbformat
+nbclient
+ipykernel
