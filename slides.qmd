@@ -393,8 +393,8 @@ where $m$ is the head dimension (scaling prevents softmax saturation).
 
 ### Dimensions
 
-- $\mathbf{Q}, \mathbf{K} \in \mathbb{R}^{N \times m}$, $\mathbf{A} \in \mathbb{R}^{N \times N}$
-- $\mathbf{T}_{\text{out}} \in \mathbb{R}^{N \times m}$
+- $\mathbf{Q}, \mathbf{K} \in \mathbb{R}^{N \times m}$, $\mathbf{V} \in \mathbb{R}^{N \times d}$, $\mathbf{A} \in \mathbb{R}^{N \times N}$
+- $\mathbf{T}_{\text{out}} \in \mathbb{R}^{N \times d}$
 
 :::
 
@@ -447,7 +447,7 @@ This is one of the most beautiful aspects of attention: the network learns seman
 
 ### Observation
 
-Different query patches produce different attention patterns. A sky patch attends to sky; a zebra patch attends to zebra. **The model learns to group semantically related regions.**
+In this example (Fig 26.12), query and key vectors are simply the **mean patch color** — no learning is involved. Yet color-based matching already groups visually coherent regions: sky patches attend to other sky patches, zebra patches to other zebra patches. In a trained model, these attention patterns become truly semantic.
 
 ## Multi-Head Self-Attention (MSA)
 
@@ -615,7 +615,7 @@ This is a fundamental difference from CNNs. CNNs have built-in spatial structure
 
 ### Adding Spatial Information
 
-Since attention is permutation-equivariant, we add position information to the tokens:
+Since attention is permutation-equivariant, we inject position information into the tokens. The book describes this as concatenating a positional code onto each token; in ViT practice, positional codes are **added** instead:
 
 $$\mathbf{t}_i \leftarrow \mathbf{t}_i + \mathbf{p}_i$$
 
@@ -1175,107 +1175,21 @@ def train_one_epoch(model, dataloader, optimizer, criterion, augment):
 - The only supervision signal comes from augmented views of the same image
 - Batch size matters: more images = more negatives = better gradients
 
-## Loading Pre-trained Results {.smaller .scrollable}
+## Training Loss Curve {.smaller .scrollable}
 
-```{python}
-#| fig-cap: "Training loss curve from real Fruits-360 training"
-checkpoint_path = Path("checkpoints/vit_contrastive_final.pth")
-checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
-cfg = checkpoint["config"]
-class_names = checkpoint["class_names"]
-losses = checkpoint["losses"]
-
-trained_model = TrainedVisionTransformer(
-    img_size=cfg["img_size"], patch_size=cfg["patch_size"],
-    embed_dim=cfg["embed_dim"], num_heads=cfg["num_heads"],
-    num_layers=cfg["num_layers"], mlp_ratio=cfg["mlp_ratio"],
-    proj_dim=cfg["proj_dim"],
-).to(device)
-trained_model.load_state_dict(checkpoint["model_state_dict"])
-trained_model.eval()
-
-print(f"Loaded checkpoint: {checkpoint['epoch']} epochs, "
-      f"{len(class_names)} classes, final loss {losses[-1]:.4f}")
-print(f"Architecture: patch={cfg['patch_size']}, embed={cfg['embed_dim']}, "
-      f"heads={cfg['num_heads']}, layers={cfg['num_layers']}")
-print(f"Classes: {class_names}")
-
-eval_tf = get_eval_transform(100)
-train_eval_ds = datasets.ImageFolder("data/Training", transform=eval_tf)
-test_eval_ds = datasets.ImageFolder("data/Test", transform=eval_tf)
-train_eval_ds = _filter_to_classes(train_eval_ds, class_names)
-test_eval_ds = _filter_to_classes(test_eval_ds, class_names)
-
-train_loader = DataLoader(train_eval_ds, batch_size=128, num_workers=0)
-test_loader = DataLoader(test_eval_ds, batch_size=128, num_workers=0)
-
-train_feats, train_labels = extract_features(trained_model, train_loader, device)
-test_feats, test_labels = extract_features(trained_model, test_loader, device)
-print(f"\nExtracted features: train {train_feats.shape}, test {test_feats.shape}")
-
-fig, ax = plt.subplots(figsize=(12, 5))
-ax.plot(range(1, len(losses) + 1), losses, color='#2563eb',
-        linewidth=2, marker='o', markersize=8)
-ax.set_xlabel("Epoch", fontsize=14)
-ax.set_ylabel("InfoNCE Loss", fontsize=14)
-ax.set_title("Contrastive Training Loss (Fruits-360)", fontsize=16)
-ax.grid(True, alpha=0.3)
-plt.tight_layout()
-plt.show()
-```
+![Training loss curve from real Fruits-360 training](results/training_loss.png){width=90%}
 
 ## Feature Extraction & t-SNE Visualization {.smaller .scrollable}
 
-```{python}
-#| fig-cap: "t-SNE of learned ViT features on Fruits-360 test set"
-from sklearn.manifold import TSNE
-
-n_classes = len(class_names)
-colors = plt.cm.tab10(np.linspace(0, 1, n_classes))
-
-tsne = TSNE(n_components=2, random_state=42, perplexity=30)
-test_2d = tsne.fit_transform(test_feats)
-
-fig, ax = plt.subplots(figsize=(12, 8))
-for c in range(n_classes):
-    mask = test_labels == c
-    ax.scatter(test_2d[mask, 0], test_2d[mask, 1],
-               c=[colors[c]], label=class_names[c], s=20, alpha=0.7)
-ax.legend(fontsize=10, loc='best', ncol=2)
-ax.set_title("t-SNE of ViT Features — Fruits-360 Test Set", fontsize=16)
-ax.set_xlabel("t-SNE 1")
-ax.set_ylabel("t-SNE 2")
-plt.tight_layout()
-plt.show()
-```
+![t-SNE of learned ViT features on Fruits-360 test set](results/tsne.png){width=90%}
 
 ::: {.notes}
-These are real features extracted from the trained ViT on Fruits-360. Even with a tiny model (2 layers, 64-dim) trained for just 5 epochs, you can see the feature space starting to organize by class.
+These are real features extracted from the trained ViT on Fruits-360. The feature space is clearly organized by class, with tight clusters and good separation between different fruit types.
 :::
 
 ## Linear Probing: Evaluating Features {.smaller}
 
-```{python}
-#| code-fold: show
-from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import accuracy_score
-
-random_train = np.random.randn(*train_feats.shape)
-random_test = np.random.randn(*test_feats.shape)
-
-clf_trained = LogisticRegression(max_iter=1000, random_state=42)
-clf_trained.fit(train_feats, train_labels)
-acc_trained = accuracy_score(test_labels, clf_trained.predict(test_feats))
-
-clf_random = LogisticRegression(max_iter=1000, random_state=42)
-clf_random.fit(random_train, train_labels)
-acc_random = accuracy_score(test_labels, clf_random.predict(random_test))
-
-print(f"Linear Probing Accuracy (Fruits-360 test set):")
-print(f"  Contrastive ViT features: {acc_trained:.1%}")
-print(f"  Random features baseline: {acc_random:.1%}")
-print(f"  Improvement:              +{acc_trained - acc_random:.1%}")
-```
+![Linear probe and k-NN results](results/knn_accuracy.png){width=85%}
 
 ### Interpretation
 
@@ -1285,32 +1199,7 @@ print(f"  Improvement:              +{acc_trained - acc_random:.1%}")
 
 ## k-NN Classification {.smaller}
 
-```{python}
-#| code-fold: show
-from sklearn.neighbors import KNeighborsClassifier
-
-results = {}
-for k in [1, 3, 5, 10, 20]:
-    knn = KNeighborsClassifier(n_neighbors=k, metric='cosine')
-    knn.fit(train_feats, train_labels)
-    acc = accuracy_score(test_labels, knn.predict(test_feats))
-    results[k] = acc
-    print(f"  k={k:2d}-NN accuracy: {acc:.1%}")
-
-fig, ax = plt.subplots(figsize=(10, 5))
-ks = list(results.keys())
-accs = list(results.values())
-ax.bar(range(len(ks)), accs, color='#2563eb', alpha=0.8)
-ax.set_xticks(range(len(ks)))
-ax.set_xticklabels([f"k={k}" for k in ks], fontsize=12)
-ax.set_ylabel("Accuracy", fontsize=14)
-ax.set_title("k-NN Classification on Fruits-360 ViT Features", fontsize=16)
-ax.set_ylim(0, 1.05)
-for i, acc in enumerate(accs):
-    ax.text(i, acc + 0.02, f"{acc:.1%}", ha='center', fontsize=12)
-plt.tight_layout()
-plt.show()
-```
+![k-NN classification accuracy across different k values](results/knn_accuracy.png){width=85%}
 
 ::: {.notes}
 k-NN accuracy is a non-parametric evaluation: no training involved, just cosine nearest neighbor lookup. High k-NN accuracy confirms the embedding space has good local structure.
@@ -1318,88 +1207,15 @@ k-NN accuracy is a non-parametric evaluation: no training involved, just cosine 
 
 ## Attention Map Visualization {.smaller .scrollable}
 
-```{python}
-#| fig-cap: "CLS token attention maps on real Fruits-360 images"
-patch_grid = cfg["img_size"] // cfg["patch_size"]
-
-raw_ds = datasets.ImageFolder(
-    "data/Test",
-    transform=T.Compose([T.Resize((100, 100)), T.ToTensor()])
-)
-raw_ds = _filter_to_classes(raw_ds, class_names)
-
-fig, axes = plt.subplots(2, 4, figsize=(16, 8))
-sample_indices = np.linspace(0, len(raw_ds) - 1, 4, dtype=int)
-for i, s_idx in enumerate(sample_indices):
-    img_tensor, label = raw_ds[s_idx]
-    ax_img = axes[0, i]
-    ax_attn = axes[1, i]
-
-    ax_img.imshow(img_tensor.permute(1, 2, 0).numpy())
-    ax_img.set_title(class_names[label], fontsize=12)
-    ax_img.axis('off')
-
-    img_for_model = eval_tf(T.ToPILImage()(img_tensor))
-    attn = get_attention_maps(trained_model, img_for_model, device)
-    cls_attn = attn[0, :, 0, 1:].mean(dim=0).cpu().numpy()
-    cls_attn = cls_attn.reshape(patch_grid, patch_grid)
-
-    ax_attn.imshow(cls_attn, cmap='magma', interpolation='nearest')
-    ax_attn.set_title("CLS attention", fontsize=12)
-    ax_attn.axis('off')
-
-axes[0, 0].set_ylabel("Original", fontsize=14)
-axes[1, 0].set_ylabel("Attention", fontsize=14)
-fig.suptitle("CLS Token Attention Maps — Real Fruits-360 Images", fontsize=16)
-plt.tight_layout()
-plt.show()
-```
+![CLS token attention maps on real Fruits-360 images](results/attention_maps.png){width=90%}
 
 ::: {.notes}
-These are real attention maps from our trained model. The CLS token's attention shows where the model focuses for each fruit image. Even a tiny model learns to attend to the object rather than the white background.
+These are real attention maps from our trained model. The CLS token's attention shows where the model focuses for each fruit image. The model learns to attend to the object rather than the white background.
 :::
 
 ## Embedding Space Analysis {.smaller}
 
-```{python}
-#| code-fold: show
-n_classes = len(class_names)
-n_pairs = 200
-
-same_class_sims = []
-diff_class_sims = []
-
-for _ in range(n_pairs):
-    c = np.random.randint(n_classes)
-    class_mask = test_labels == c
-    class_feats = test_feats[class_mask]
-    if len(class_feats) >= 2:
-        idx = np.random.choice(len(class_feats), 2, replace=False)
-        f1, f2 = class_feats[idx[0]], class_feats[idx[1]]
-        sim = np.dot(f1, f2) / (np.linalg.norm(f1) * np.linalg.norm(f2))
-        same_class_sims.append(sim)
-
-    c2 = (c + np.random.randint(1, n_classes)) % n_classes
-    other_feats = test_feats[test_labels == c2]
-    f3 = other_feats[np.random.randint(len(other_feats))]
-    sim_diff = np.dot(class_feats[0], f3) / (np.linalg.norm(class_feats[0]) * np.linalg.norm(f3))
-    diff_class_sims.append(sim_diff)
-
-fig, ax = plt.subplots(figsize=(12, 5))
-ax.hist(same_class_sims, bins=30, alpha=0.7, color='#2563eb', label='Same class', density=True)
-ax.hist(diff_class_sims, bins=30, alpha=0.7, color='#dc2626', label='Different class', density=True)
-ax.set_xlabel("Cosine Similarity", fontsize=14)
-ax.set_ylabel("Density", fontsize=14)
-ax.set_title("Cosine Similarity Distribution (Fruits-360)", fontsize=16)
-ax.legend(fontsize=12)
-plt.tight_layout()
-plt.show()
-
-align = np.mean([1 - s for s in same_class_sims])
-uniform = np.log(np.mean([np.exp(-2 * (1 - s)) for s in diff_class_sims]))
-print(f"Alignment (lower is better):  {align:.4f}")
-print(f"Uniformity (lower is better): {uniform:.4f}")
-```
+![Cosine similarity distribution between same-class and different-class pairs](results/cosine_similarity.png){width=90%}
 
 # Part 6: Discussion & Conclusion {background-color="#2c3e50" style="color: white;"}
 
@@ -1475,7 +1291,7 @@ print(f"Uniformity (lower is better): {uniform:.4f}")
 ### Textbook
 
 4. Torralba, Isola & Freeman, **"Foundations of Computer Vision"** (MIT Press)
-   — Chapter 26: Transformers | Chapter 30: Contrastive Learning
+   — Chapter 26: Transformers | Chapter 30: Representation Learning
 
 ### Dataset
 
