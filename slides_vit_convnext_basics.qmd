@@ -263,36 +263,170 @@ ConvNeXt will **invert** this pattern.
 
 ::::
 
-## Depthwise vs Pointwise Convolution
+## Standard Convolution: The Starting Point
 
 :::: {.columns}
 
 ::: {.column width="55%"}
 
-### Splitting A Standard Convolution
+### What A Standard $k \times k$ Conv Does
 
-A standard conv mixes **space** *and* **channels** at the same time. We can split that work:
+At every output position it computes a dot product over a $k \times k$ window *across all input channels*:
 
-- **Depthwise (DW)** — one filter *per channel*, spatial mixing **only**
-- **Pointwise (PW)** — a 1×1 conv, channel mixing **only**
+- **Spatial mixing** — neighbours within the $k \times k$ window
+- **Channel mixing** — every input channel talks to every output channel
 
-Together, DW + PW does roughly what a standard conv does — but with **far fewer parameters**, and with spatial and channel mixing now **decoupled**.
+In other words: *"mix space **and** channels in one shot"*.
+
+### The Price Tag
+
+Each output channel needs its own set of $k \times k$ weights for every input channel:
+
+$$\text{params} \;=\; C_{\text{in}} \cdot C_{\text{out}} \cdot k^2$$
+
+For $C=96$ and $k=7$: roughly $96 \times 96 \times 49 \approx 451{,}000$ weights — *per layer*.
 
 :::
 
 ::: {.column width="45%"}
 
-### Why This Matters
+### Why This Is Wasteful
 
-- Depthwise conv is **cheap** → you can afford **large kernels** (7×7 and up) for a wider receptive field.
-- Pointwise convs can be **wide** and hold most of the network's capacity.
+A single kernel is asked to do **two jobs at once**:
 
-### The Parallel To Transformers
+- Decide *which neighbours* matter (spatial structure)
+- Decide *which feature channels* matter (cross-channel mixing)
 
-| Transformer | Modern CNN |
-|-------------|------------|
-| Self-attention *(positions)* | Depthwise conv *(positions)* |
-| MLP *(channels)*             | Pointwise conv *(channels)* |
+These are different questions. Modern architectures ask them **separately** — splitting the work between **depthwise** and **pointwise** convolutions.
+
+:::
+
+::::
+
+## Depthwise Convolution: Mix Space *Only*
+
+:::: {.columns}
+
+::: {.column width="55%"}
+
+### The Idea
+
+Run $k \times k$ filters on each channel **independently** — no cross-channel talk at all.
+
+- Each of the $C$ channels has its **own** $k \times k$ kernel
+- Channel $c$ in the output depends **only** on channel $c$ of the input
+- Parameters: $C \cdot k^2$ (linear in $C$, not quadratic!)
+
+### A Picture In Your Head
+
+Think of an RGB image: a depthwise conv runs **one** small filter over the red channel, **another** over the green, **another** over the blue. The three colours **never mix**.
+
+### The Trade-Off
+
+- **Very cheap** — orders of magnitude fewer parameters
+- **Missing** — no channel mixing, so feature channels can't combine
+- **Fix:** follow it up with a **pointwise** conv (next slide)
+
+:::
+
+::: {.column width="45%"}
+
+### Concrete Numbers ($C=96$, $k=7$)
+
+| Layer | Parameters |
+|-------|-----------:|
+| Standard 7×7 conv | ≈ 451,000 |
+| **Depthwise 7×7** | **≈ 4,700** |
+
+A ~**100× reduction** in parameters for the spatial part.
+
+### Why This Is A Game-Changer
+
+Because depthwise convs are so cheap, you can afford a **large kernel** (7×7, 9×9, even 11×11) without blowing up the parameter budget. A larger kernel means a **bigger receptive field per layer** — closer to what self-attention offers.
+
+:::
+
+::::
+
+## Pointwise (1×1) Convolution: Mix Channels *Only*
+
+:::: {.columns}
+
+::: {.column width="55%"}
+
+### The Idea
+
+A convolution with kernel size **1×1** looks at a single spatial position at a time, but combines **all** input channels into each output channel.
+
+- No spatial neighbours involved
+- Pure **channel mixing** — a per-pixel linear layer
+- Parameters: $C_{\text{in}} \cdot C_{\text{out}}$ (no $k^2$ factor)
+
+### Equivalently…
+
+A 1×1 conv is just a **linear layer applied at every pixel**. In the ConvNeXt block you'll actually see it written as `nn.Linear(...)` with a channels-last tensor — same operation.
+
+### The Role It Plays
+
+If depthwise conv answers *"which neighbours matter?"*, pointwise conv answers *"how should the features themselves combine?"*.
+
+:::
+
+::: {.column width="45%"}
+
+### Depthwise + Pointwise = Depthwise Separable
+
+Stacking the two gives you almost the same expressive power as a standard conv, with dramatically fewer parameters:
+
+$$\underbrace{C \cdot k^2}_{\text{depthwise}} \;+\; \underbrace{C \cdot C}_{\text{pointwise}}$$
+
+vs.
+
+$$\underbrace{C^2 \cdot k^2}_{\text{standard conv}}$$
+
+For $C=96, k=7$: **≈ 13,900** vs **≈ 451,000** — still a ~**30× reduction**, but now both spatial *and* channel mixing are handled.
+
+### The Deeper Takeaway
+
+The split **decouples** two independent decisions. Each half can be tuned separately — you can make the depthwise kernel **larger** (wider receptive field) *and* the pointwise layer **wider** (more feature capacity) without paying $k^2 \cdot C^2$.
+
+:::
+
+::::
+
+## The Parallel To Transformers
+
+:::: {.columns}
+
+::: {.column width="50%"}
+
+### Same Recipe, Different Mixer
+
+Every modern block does two things:
+
+1. **Mix across positions** — *"which neighbours matter here?"*
+2. **Mix across channels** — *"how should the features combine?"*
+
+| Architecture | Positions | Channels |
+|-------------|-----------|----------|
+| ResNet      | 3×3 conv *(dense)* | 1×1 conv (multiple) |
+| **ConvNeXt** | **7×7 depthwise**  | **1×1 pointwise, expanded 4×** |
+| **ViT**      | **Self-attention** | **MLP, expanded 4×** |
+
+:::
+
+::: {.column width="50%"}
+
+### Why The Comparison Holds
+
+- A **depthwise conv** and **self-attention** both *only* mix positions — they never mix channels directly.
+- A **pointwise conv** and the **MLP** both *only* mix channels — they don't care about spatial structure.
+
+The main difference between ConvNeXt and ViT is just:
+
+> ConvNeXt mixes positions with a **fixed local 7×7** window. ViT mixes them with a **global, data-dependent** attention matrix.
+
+Everything else — residuals, LayerNorm, GELU, expand-4×-then-shrink — is **shared**.
 
 :::
 
