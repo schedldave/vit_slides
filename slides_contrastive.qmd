@@ -79,6 +79,10 @@ device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 4. Train both ConvNeXt and ViT backbones with contrastive learning
 5. Evaluate and compare learned representations
 
+::: {.callout-note appearance="simple"}
+**Prerequisites:** `slides_vit_convnext_basics.qmd` (core concepts), then `slides_convnext.qmd` and `slides_vit.qmd` (the two backbones used here).
+:::
+
 ::: {.notes}
 This lecture builds on the CNN (ConvNeXt) and ViT lectures. We now use both architectures as backbones for self-supervised contrastive learning.
 :::

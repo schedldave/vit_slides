@@ -1,0 +1,810 @@
+---
+title: "Basics for ViT & ConvNeXt"
+subtitle: "Core Concepts You Need Before the Deep Dive"
+author: "Computer Vision Lecture"
+date: today
+format:
+  revealjs:
+    theme: default
+    slide-number: true
+    chalkboard: true
+    preview-links: auto
+    fig-align: center
+    transition: slide
+    width: 1600
+    height: 900
+    smaller: true
+    scrollable: true
+    footer: "Basics for ViT & ConvNeXt | Foundations of Computer Vision"
+---
+
+# Welcome {background-color="#2c3e50" style="color: white;"}
+
+## Why This Deck?
+
+### The Goal
+
+This is a **primer** for the two follow-up lectures:
+
+- *Modern CNNs: From ResNet to ConvNeXt*
+- *Vision Transformers: From Attention to Image Classification*
+
+Both lectures move fast. This deck collects the **core concepts** you need to keep up.
+
+### What We Assume You Know
+
+- Fully connected neural networks, backpropagation, gradient descent
+- Convolutional neural networks in principle: kernels, feature maps, pooling
+- Cross-entropy loss for classification
+- PyTorch-style tensors of shape `(B, C, H, W)`
+
+### What We'll (Re-)Cover Today
+
+1. A quick **CNN refresher** — and where CNNs hit a wall
+2. The **building blocks of modern CNNs** (ConvNeXt preview)
+3. The **idea of attention** and why it matters for images (ViT preview)
+4. A shared **mental model** that ties both architectures together
+
+## Roadmap
+
+### Part 1 — CNN Recap
+
+Kernels, feature maps, hierarchy, receptive field, inductive bias, limits.
+
+### Part 2 — Modernising the CNN
+
+Residuals, depthwise vs pointwise conv, normalisation, activations, inverted bottleneck.
+
+### Part 3 — From Pixels to Tokens
+
+Patches, token embeddings, why "tokens" are a useful abstraction.
+
+### Part 4 — The Attention Idea
+
+Data-dependent mixing, Query-Key-Value, self-attention, multi-head, positional encoding.
+
+### Part 5 — One Mental Model
+
+*Mix across positions, then transform per position* — how ConvNeXt and ViT both follow this recipe.
+
+# Part 1: CNN Recap {background-color="#2c3e50" style="color: white;"}
+
+## What a CNN Actually Does
+
+:::: {.columns}
+
+::: {.column width="55%"}
+
+### The Convolution Operation
+
+A CNN slides a small **kernel** (e.g. 3×3) over the image and takes a dot product at each position.
+
+### Three Properties Worth Remembering
+
+- **Local** — each output depends on a small window
+- **Translation-equivariant** — the same kernel is reused everywhere
+- **Parameter-efficient** — a 3×3 kernel has 9 weights, independent of image size
+
+These are strong **inductive biases** that match how natural images behave.
+
+:::
+
+::: {.column width="45%"}
+
+### Typical CNN Block (pre-2020)
+
+```
+Conv 3×3 → BatchNorm → ReLU
+     ↓
+Conv 3×3 → BatchNorm → ReLU
+     ↓
+  + Residual
+```
+
+### Typical Architecture
+
+1. **Stem** — aggressive downsampling
+2. **Body** — stack of residual blocks
+3. **Head** — Global Avg Pool → Linear
+
+:::
+
+::::
+
+## Feature Hierarchies
+
+### What Different Layers See
+
+Stacking convolutions builds a **hierarchy of features**:
+
+| Depth | Receptive field | What it tends to learn |
+|-------|-----------------|------------------------|
+| Early layers  | Small (a few pixels)  | Edges, colour blobs, simple textures |
+| Mid layers    | Medium (tens of pixels) | Parts: wheels, leaves, eyes |
+| Late layers   | Large (most of image) | Whole objects, scenes, semantics |
+
+### How the Hierarchy Emerges
+
+- Each conv adds a small local window
+- Stride and pooling **shrink** the spatial size, **growing** the receptive field
+- **Channels grow** as resolution shrinks — more abstract concepts, fewer spatial positions
+
+### The Key Insight
+
+A CNN is a pyramid: it trades **spatial detail** for **semantic depth**.
+
+## Receptive Field: The Key Bottleneck
+
+:::: {.columns}
+
+::: {.column width="50%"}
+
+### What Is It?
+
+The **receptive field** of an output neuron is the region of the *input image* that can influence it.
+
+- Single 3×3 conv → receptive field 3×3
+- Two stacked 3×3 convs → 5×5
+- Three stacked 3×3 convs → 7×7
+- With stride/pooling, it grows much faster
+
+### The Problem
+
+To see a **whole object**, you need a receptive field at least as large as that object. For 224×224 images, this demands a **deep** network.
+
+### The Consequence
+
+Two distant patches (top-left vs bottom-right) can only interact **many layers in**. Early layers cannot "see" global context.
+
+:::
+
+::: {.column width="50%"}
+
+![A 3×3 kernel only sees a 3×3 neighborhood — distant nodes cannot communicate in early layers (Torralba, Isola & Freeman, *Foundations of Computer Vision*, Fig 26.1)](images/transformers_fig-transformers-CNN_limitations.png){width=95%}
+
+:::
+
+::::
+
+## CNN Inductive Biases — A Double-Edged Sword
+
+:::: {.columns}
+
+::: {.column width="50%"}
+
+### The Bright Side
+
+- Locality and translation-equivariance **match natural images**
+- Strong priors = **good performance with little data**
+- Fewer parameters than a fully connected net on images
+- Fast to train and run
+
+### The Dark Side
+
+- **Global context is hard**: you must go deep
+- Fixed kernel shape: same mixing at every spatial location, regardless of content
+- Limited ability to model **long-range relationships** (e.g. "the object on the left is the same as the one on the right")
+
+:::
+
+::: {.column width="50%"}
+
+### Three Ways Matrices Mix Information
+
+![Fully connected, convolutional, and self-attention layers — the same "mix then modify" idea with very different weight structures (Torralba, Isola & Freeman, *Foundations of CV*, Fig 26.21)](images/transformers_affine_layer_comparison.png){width=95%}
+
+Early layers of a CNN mix only *neighbours*. An attention layer mixes *everything* — with weights that depend on content.
+
+:::
+
+::::
+
+## The Open Question (circa 2020)
+
+### Two Camps
+
+- **Vision Transformers** (ViT) skip the local bias entirely and let the network learn global relationships from data.
+- **Modern CNNs** (ConvNeXt) keep locality but borrow almost every other design choice from transformers.
+
+### Both Camps Agree On…
+
+- Global mixing is useful
+- Normalisation should be stable (LayerNorm-style)
+- Smoother activations (GELU) beat ReLU
+- Separating *spatial mixing* from *channel mixing* is a great idea
+
+> The next sections introduce exactly these shared building blocks.
+
+# Part 2: Building Blocks for Modern CNNs {background-color="#2c3e50" style="color: white;"}
+
+## Residual Connections
+
+:::: {.columns}
+
+::: {.column width="55%"}
+
+### The Idea
+
+Instead of learning the full transformation, learn a **correction** added to the input:
+
+$$\mathbf{x}_{\text{out}} = \mathbf{x}_{\text{in}} + f(\mathbf{x}_{\text{in}})$$
+
+### Why It Matters
+
+- Gradients flow through the identity path → **deep networks train**
+- Each block makes an **incremental update**
+- If $f$ learns nothing, the block is still an identity, not a disaster
+- Now ubiquitous: ResNet, ConvNeXt, every Transformer block
+
+### How To Picture It
+
+Think of a residual block as saying: *"Keep what you had, and add a refinement."* Deep networks become a **sequence of refinements** rather than a single giant transformation.
+
+:::
+
+::: {.column width="45%"}
+
+### ResNet Bottleneck (pre-modern)
+
+```
+Input  (256 channels)
+   ↓ Conv 1×1 → ReLU   (shrink to 64)
+   ↓ Conv 3×3 → ReLU   (spatial work)
+   ↓ Conv 1×1          (expand to 256)
+   + Residual ──────────
+   ↓
+Output (256 channels)
+```
+
+Shrink → work → expand.
+ConvNeXt will **invert** this pattern.
+
+:::
+
+::::
+
+## Depthwise vs Pointwise Convolution
+
+:::: {.columns}
+
+::: {.column width="55%"}
+
+### Splitting A Standard Convolution
+
+A standard conv mixes **space** *and* **channels** at the same time. We can split that work:
+
+- **Depthwise (DW)** — one filter *per channel*, spatial mixing **only**
+- **Pointwise (PW)** — a 1×1 conv, channel mixing **only**
+
+Together, DW + PW does roughly what a standard conv does — but with **far fewer parameters**, and with spatial and channel mixing now **decoupled**.
+
+:::
+
+::: {.column width="45%"}
+
+### Why This Matters
+
+- Depthwise conv is **cheap** → you can afford **large kernels** (7×7 and up) for a wider receptive field.
+- Pointwise convs can be **wide** and hold most of the network's capacity.
+
+### The Parallel To Transformers
+
+| Transformer | Modern CNN |
+|-------------|------------|
+| Self-attention *(positions)* | Depthwise conv *(positions)* |
+| MLP *(channels)*             | Pointwise conv *(channels)* |
+
+:::
+
+::::
+
+## Inverted Bottleneck
+
+:::: {.columns}
+
+::: {.column width="50%"}
+
+### ResNet — Shrink → Work → Expand
+
+```
+256 → 1×1 conv      → 64
+ 64 → 3×3 conv      → 64   (spatial work)
+ 64 → 1×1 conv      → 256
+```
+
+### ConvNeXt / Transformer — Work → Expand → Shrink
+
+```
+ 96 → 7×7 depthwise → 96   (spatial work)
+ 96 → Linear        → 384  (expand 4×)
+384 → GELU → Linear → 96
+```
+
+The Transformer MLP follows the same recipe: **expand 4×, then shrink back**.
+
+:::
+
+::: {.column width="50%"}
+
+### Why Invert?
+
+- Spatial mixing doesn't need many channels
+- Channel mixing benefits from **more capacity** → expand before the nonlinearity
+- Matches the MLP inside every Transformer block
+
+### The Modern Rule Of Thumb
+
+1. Mix across positions **cheaply**
+2. Expand channels (4×), apply nonlinearity
+3. Project back down
+4. Add residual
+
+This pattern is everywhere in modern vision architectures.
+
+:::
+
+::::
+
+## Normalisation: BatchNorm vs LayerNorm
+
+:::: {.columns}
+
+::: {.column width="55%"}
+
+### BatchNorm (classical CNN)
+
+- Normalises each **channel** over the **batch + spatial** dimensions
+- Works well with large batches
+- **Problem**: fails with small batches, awkward for variable-length / heterogeneous inputs, noisy during inference
+
+### LayerNorm (transformers & ConvNeXt)
+
+- Normalises each **sample** over its **feature dimension**
+- **No dependence on the batch** — stable for small batches, online inference, variable-size inputs
+- Dominant choice in transformers; ConvNeXt adopts it too
+
+### Practical Note
+
+ConvNeXt applies LayerNorm in *channels-last* format: temporarily permute `(B, C, H, W)` → `(B, H, W, C)`, normalise across `C`, then permute back.
+
+:::
+
+::: {.column width="45%"}
+
+### What Each Normalisation Averages Over
+
+- **BatchNorm**: *"What is typical for this channel across the whole batch?"*
+- **LayerNorm**: *"What is typical across the features of this single sample?"*
+
+### Why LayerNorm Fits Modern Architectures
+
+- Per-sample → independent of batch size
+- Per-feature → naturally aligned with Transformer's per-token processing
+- Works identically at train and inference time (no running statistics)
+
+:::
+
+::::
+
+## Activation: From ReLU to GELU
+
+### ReLU
+
+$$\text{ReLU}(x) = \max(0, x)$$
+
+- Simple, cheap, the default for years
+- **Hard** zero for negatives → dead neurons possible
+
+### GELU (Gaussian Error Linear Unit)
+
+$$\text{GELU}(x) = x \cdot \Phi(x) \approx x \cdot \sigma(1.702\,x)$$
+
+- **Smooth**: small negative inputs leak a small signal
+- Probabilistic interpretation: "scale $x$ by the probability that it is positive under a Gaussian"
+- Used in BERT, GPT, ViT, and ConvNeXt
+
+### Fewer Activations, Fewer Norms
+
+Transformers use **only one** normalisation and **one** activation per sub-block. ConvNeXt follows suit: a single GELU between the two pointwise convs, and a single LayerNorm.
+
+**Lesson**: less is often more — every extra ReLU and BatchNorm also throws away information.
+
+## The Modern Block Recipe (Shared)
+
+### Whether It's ConvNeXt Or ViT, The Block Looks Like:
+
+1. **Normalise** *(LayerNorm)*
+2. **Mix across positions**
+   - ConvNeXt: 7×7 **depthwise conv**
+   - ViT: **multi-head self-attention**
+3. **Residual**
+4. **Normalise** *(LayerNorm)*
+5. **Mix across channels** *(expand 4× → GELU → shrink)*
+6. **Residual**
+
+### Why They Look So Similar
+
+This is the central message: **ConvNeXt and ViT are two instances of the same general template** — they only differ in *how* they mix positions.
+
+If you remember this recipe, you already understand the macro-structure of both networks.
+
+# Part 3: From Pixels to Tokens {background-color="#2c3e50" style="color: white;"}
+
+## Why Tokens?
+
+:::: {.columns}
+
+::: {.column width="50%"}
+
+### The Core Abstraction
+
+A **token** is a $d$-dimensional vector that represents *some chunk of the input*.
+
+- In NLP: a token is a (sub-)word
+- In vision: a token is a **patch** of the image
+- Each token is later processed by layers that don't care about the original pixel grid
+
+### Why This Helps
+
+- Uniform data type → uniform operations
+- Allows us to use the same machinery used for language (Transformers)
+- Decouples **what** each piece represents from **where** it was in the image
+
+:::
+
+::: {.column width="50%"}
+
+![Turning an image into a grid of patch tokens — each patch becomes one "visual word" (Torralba, Isola & Freeman, *Foundations of CV*, Fig 26.2)](images/transformers_fig-transformers-tokenization.png){width=95%}
+
+:::
+
+::::
+
+## Patches: The Bridge From Image To Sequence
+
+### Step By Step
+
+1. **Split** the image into non-overlapping patches (e.g. 16×16 pixels)
+2. **Flatten** each patch into a vector (e.g. 16·16·3 = 768 numbers)
+3. **Project** linearly into a $d$-dimensional embedding
+
+$$\text{token}_i = \mathbf{W}_{\text{embed}} \cdot \text{flatten}(\text{patch}_i)$$
+
+### Dimensions For A 224×224 Image With 16×16 Patches
+
+- Number of patches: $(224/16)^2 = 196$
+- Each token: $d = 768$-dim vector
+- Full token matrix: $196 \times 768$
+
+### Fun Fact
+
+This "patch embedding" is **exactly a strided convolution** with `kernel_size = stride = patch_size`. ConvNeXt's *patchify stem* and ViT's *patch embedding* are the **same operation**, just described in different languages.
+
+## Tokens Lose Position — That's A Feature *And* A Bug
+
+### The Feature
+
+Treating an image as a **set of tokens** makes the model:
+
+- Order-agnostic → can swap, mask, or drop tokens freely
+- Flexible → works for images, video, 3D point clouds, text, all with the same core
+
+### The Bug
+
+Without positions, two images differing only in **layout** look identical to a pure attention layer:
+
+![Shuffling the input patches shuffles the output patches — self-attention doesn't know *where* tokens came from (Torralba, Isola & Freeman, *Foundations of CV*, Fig 26.15)](images/transformers_permutation_equivariance.png){width=75%}
+
+### Fix: Positional Encodings
+
+Add a position-dependent vector $\mathbf{p}_i$ to each token:
+
+$$\mathbf{t}_i \leftarrow \mathbf{t}_i + \mathbf{p}_i$$
+
+Now the tokens "know" where they came from, and the attention layer can use that information if it helps.
+
+# Part 4: The Attention Idea {background-color="#2c3e50" style="color: white;"}
+
+## What Is Attention, Really?
+
+:::: {.columns}
+
+::: {.column width="55%"}
+
+### The Human Analogy
+
+- You don't process every pixel of a scene equally
+- You **selectively focus** on parts that are relevant for your task
+- Where you look depends on **content**, not just location
+
+### The Computational Analogy
+
+A CNN uses **fixed** weights to mix positions.
+An attention layer uses **data-dependent** weights.
+
+> The weights that mix spatial information should depend on the content, not just the position.
+
+:::
+
+::: {.column width="45%"}
+
+![Attention as selective focus — different queries attend to different parts of the scene (Torralba, Isola & Freeman, *Foundations of CV*, Fig 26.7)](images/transformers_attention_layer_safari_query_cartoon.png){width=95%}
+
+:::
+
+::::
+
+## Fixed vs Data-Dependent Mixing
+
+:::: {.columns}
+
+::: {.column width="50%"}
+
+### Fully Connected / Convolutional Layer
+
+$$\mathbf{T}_{\text{out}} = \mathbf{W}\,\mathbf{T}_{\text{in}}$$
+
+- $\mathbf{W}$ is a **learned parameter**
+- Same for every input
+- "How to mix" is decided at training time
+
+### Attention Layer
+
+$$\mathbf{T}_{\text{out}} = \mathbf{A}(\mathbf{T}_{\text{in}})\,\mathbf{T}_{\text{in}}$$
+
+- $\mathbf{A}$ is **computed from the input**
+- Different for every input
+- "How to mix" is decided at inference time, per example
+
+:::
+
+::: {.column width="50%"}
+
+![Fully connected vs attention — same shape, very different meaning of the weight matrix (Torralba, Isola & Freeman, *Foundations of CV*, Fig 26.6)](images/transformers_fc_vs_attn.png){width=95%}
+
+### Why This Is Powerful
+
+The model can **dynamically route information** based on what it sees. Two visually similar regions will attend to one another, regardless of their positions in the image.
+
+:::
+
+::::
+
+## Query, Key, Value — One Metaphor To Rule Them All
+
+:::: {.columns}
+
+::: {.column width="55%"}
+
+### The Database Metaphor
+
+A key-value store (like a Python `dict`):
+
+1. Submit a **query** $\mathbf{q}$
+2. Compare it against every **key** $\mathbf{k}_j$
+3. Return the matching **values** $\mathbf{v}_j$
+
+### Attention: A "Soft" Database Lookup
+
+Each token produces all three roles ($\mathbf{q}$, $\mathbf{k}$, $\mathbf{v}$) from itself via learned linear projections. The "match score" between tokens $i$ and $j$ is just a dot product $\mathbf{q}_i^\top \mathbf{k}_j$, which a softmax turns into a mixing weight.
+
+### In Plain English
+
+*"For each token, look at every other token, decide how relevant each one is, and mix their values using those relevance scores."*
+
+:::
+
+::: {.column width="45%"}
+
+![Query, keys, values and the resulting weighted sum (Torralba, Isola & Freeman, *Foundations of CV*, Fig 26.8)](images/transformers_attn_arch1.png){width=95%}
+
+:::
+
+::::
+
+## Self-Attention: Every Token Is A Query
+
+### The Setup
+
+In **self-attention**, every token plays all three roles:
+
+- Everyone submits a query
+- Everyone acts as a key
+- Everyone offers a value
+
+### The Full Formula (Scaled Dot-Product Attention)
+
+$$\text{Attn}(\mathbf{Q}, \mathbf{K}, \mathbf{V}) = \text{softmax}\!\left(\tfrac{\mathbf{Q}\mathbf{K}^\top}{\sqrt{m}}\right)\mathbf{V}$$
+
+- $\mathbf{Q}\mathbf{K}^\top$ is an $N \times N$ matrix of pairwise scores
+- $\sqrt{m}$ scales to prevent the softmax from saturating
+- The softmax turns scores into a probability-like mixing matrix
+- Finally, the matrix is used to mix the values
+
+### The Takeaway
+
+Self-attention is just: *"every token attends to every other token, using learned projections to decide how much."*
+It gives the network a **global receptive field from layer 1** — the single biggest difference from a CNN.
+
+## A Visual Example Of Attention
+
+![Self-attention maps on a safari image: each map shows one row of the attention matrix, reshaped back onto the image. Tokens end up attending to patches with similar content — sky-to-sky, zebra-to-zebra. (Torralba, Isola & Freeman, *Foundations of CV*, Fig 26.12)](images/transformers_transformers_attn_ex.png){width=80%}
+
+### What To Notice
+
+- Attention **groups** visually similar regions
+- The grouping is **data-driven**, not hard-coded
+- In a trained ViT, these attention patterns become **semantic**: "attend to the fruit, ignore the background"
+
+## Multi-Head Attention
+
+### Why Multiple Heads?
+
+A single attention head computes **one kind of similarity**. But tokens can be related in many ways:
+
+- Spatial proximity ("next to me")
+- Colour similarity ("same colour")
+- Semantic category ("also a piece of fruit")
+- Part-whole relationships ("my stem")
+
+### How It Works
+
+- Run $h$ attention heads **in parallel**, each with its own $\mathbf{W}_q, \mathbf{W}_k, \mathbf{W}_v$
+- Each head uses a smaller dimension $m = d / h$ — total compute is similar to one big head
+- Concatenate the outputs, then project back with a learned $\mathbf{W}_o$
+
+### The Intuition
+
+**Different heads learn different "reasons" to pay attention**, and the final output combines them all.
+It's like having several specialists read the same document, each highlighting different things.
+
+## Putting It Into A Transformer Block
+
+:::: {.columns}
+
+::: {.column width="55%"}
+
+### The Transformer / ViT Block
+
+1. **LayerNorm**
+2. **Multi-Head Self-Attention** — mix across positions
+3. **Residual**
+4. **LayerNorm**
+5. **MLP** (expand 4× → GELU → shrink) — mix across channels
+6. **Residual**
+
+Stack $L$ of these blocks. Done.
+
+### Compare To ConvNeXt
+
+| Step | ConvNeXt | ViT |
+|------|----------|-----|
+| Spatial mix | 7×7 depthwise conv | Multi-head self-attention |
+| Channel mix | Linear → GELU → Linear (4×) | Linear → GELU → Linear (4×) |
+| Norm | LayerNorm | LayerNorm |
+| Residual | Yes | Yes |
+
+:::
+
+::: {.column width="45%"}
+
+![Transformer block as a sequence of "mix then modify" operations with residuals and LayerNorm (Torralba, Isola & Freeman, *Foundations of CV*, Fig 26.13)](images/transformers_transformer_vs_MLP.png){width=75%}
+
+![Full ViT architecture — patchify, add positions, stack blocks, classify with a CLS token (Torralba, Isola & Freeman, *Foundations of CV*, Fig 26.14)](images/transformers_ViT_arch.png){width=75%}
+
+:::
+
+::::
+
+# Part 5: One Mental Model {background-color="#2c3e50" style="color: white;"}
+
+## The Unified Picture
+
+### Almost Every Modern Vision Backbone Follows The Same Recipe:
+
+1. **Tokenise** the image — patches of pixels become vectors
+   *(ViT: linear projection; ConvNeXt: patchify stem)*
+2. **Alternate** between
+   - **spatial mixing** (across positions)
+   - **channel mixing** (per position)
+3. **Add residuals** and **normalise** after every block
+4. **Pool** (or use a CLS token) and classify
+
+The question is just *how* you mix across positions.
+
+## Spatial Mixing: A Spectrum
+
+| Method | Mixes how far? | Weights depend on? |
+|--------|----------------|---------------------|
+| 3×3 standard conv | Local (3×3) | Fixed, position-agnostic |
+| 7×7 depthwise conv *(ConvNeXt)* | Medium-local (7×7) | Fixed, position-agnostic |
+| Self-attention *(ViT)* | **Global** | **Content of the input** |
+
+### What To Remember
+
+- **Going from CNN to ViT** means: replace a local, fixed mixer with a global, data-dependent mixer.
+- **Going from ResNet to ConvNeXt** means: keep the local mixer, but upgrade *everything else* around it.
+- Surprisingly, with the right design, both reach very similar accuracy on standard benchmarks.
+
+## Comparison Cheat Sheet
+
+| | **Classic CNN** | **ConvNeXt** | **ViT** |
+|---|----------------|--------------|--------|
+| Spatial mix   | 3×3 conv (dense) | 7×7 depthwise conv | Self-attention (global) |
+| Channel mix   | 1×1 conv + ReLU (multiple) | Linear ×4 + GELU (single) | Linear ×4 + GELU (single) |
+| Normalisation | BatchNorm | LayerNorm | LayerNorm |
+| Activation    | ReLU | GELU | GELU |
+| Receptive field | Grows with depth | Grows with depth | **Global from layer 1** |
+| Inductive bias | Strong locality | Strong locality | Weak (learned positions) |
+| Data efficiency | Good on small data | Good on small data | Needs more data / pre-training |
+| Scalability | Saturates | Strong | **Excellent** with scale |
+
+## Before The Deep Dives: Checklist
+
+:::: {.columns}
+
+::: {.column width="50%"}
+
+### You Should Now Recognise…
+
+- **Local receptive field** (and why it limits CNNs)
+- **Residual connections** and why deep nets train
+- **LayerNorm** vs **BatchNorm**
+- **GELU** vs **ReLU**
+- **Depthwise** vs **pointwise** convolutions
+
+:::
+
+::: {.column width="50%"}
+
+### …And The ViT Vocabulary
+
+- **Token** / **patch** embedding
+- **Positional encoding**
+- **Query, Key, Value** self-attention
+- **Multi-head** attention
+- **Inverted bottleneck** / MLP block
+
+:::
+
+::::
+
+### Next Up In This Course
+
+- `slides_convnext.qmd` — Modern CNNs, step by step from ResNet to ConvNeXt
+- `slides_vit.qmd` — From attention to a full ViT classifier on Fruits-360
+- `slides_contrastive.qmd` — Pre-training both backbones **without labels**
+
+## References & Further Reading
+
+### Foundational Papers
+
+1. He et al., **"Deep Residual Learning for Image Recognition"** (CVPR 2016) — ResNet.
+2. Vaswani et al., **"Attention Is All You Need"** (NeurIPS 2017) — the Transformer.
+3. Dosovitskiy et al., **"An Image Is Worth 16×16 Words"** (ICLR 2021) — Vision Transformer (ViT).
+4. Liu et al., **"A ConvNet for the 2020s"** (CVPR 2022) — ConvNeXt.
+5. Howard et al., **"MobileNets"** (2017) — depthwise separable convolutions.
+
+### Textbook
+
+6. Torralba, Isola & Freeman, **"Foundations of Computer Vision"** (MIT Press) — the source of most figures in this deck. See especially the chapter on Transformers and preceding CNN chapters.
+
+### Follow-Up Decks In This Course
+
+- `slides_convnext.qmd` — Modern CNNs from ResNet to ConvNeXt
+- `slides_vit.qmd` — Vision Transformers from attention to classification
+- `slides_contrastive.qmd` — Contrastive pre-training for ViT and ConvNeXt
+
+## Questions? {.center}
+
+### Thanks — and see you in the deep-dive lectures!
+
+<br>
+
+#### One-Sentence Takeaways
+
+1. **CNNs** see locally and build up global context through depth.
+2. **Transformers** see globally from layer one by computing mixing weights *from the data*.
+3. **ConvNeXt** shows that a CNN, redesigned with Transformer ideas, is just as capable.
+4. **ViT** shows that without any convolution at all, a pure attention model can match or beat CNNs at scale.
+5. All of them share one recipe: **mix across positions, then transform per position — and add residuals.**

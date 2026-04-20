@@ -71,6 +71,10 @@ device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 3. Build a complete Vision Transformer architecture
 4. Train and evaluate a ViT classifier on real image data
 
+::: {.callout-note appearance="simple"}
+**Prerequisite:** the companion deck `slides_vit_convnext_basics.qmd` covers the core concepts (tokens, attention, residuals, LayerNorm, GELU) at a high level. Skim it first if any of those terms feel new.
+:::
+
 ::: {.notes}
 This lecture focuses on ViT for classification — the simplest and most direct application. Contrastive learning with ViTs is covered in a separate lecture.
 :::

@@ -19,9 +19,20 @@ pip install -r requirements.txt
 
 | File | Description |
 |------|-------------|
-| `slides.qmd` | Main Quarto revealjs presentation with embedded Python code |
-| `train_vit.py` | Standalone training script — ViT + contrastive learning on Fruits-360 |
+| `slides_vit_convnext_basics.qmd` | Basics primer — core concepts (CNN recap, tokens, attention, residuals, LayerNorm, GELU) with no code |
+| `slides_convnext.qmd` | Modern CNNs lecture — from ResNet to ConvNeXt, with live PyTorch code |
+| `slides_vit.qmd` | Vision Transformer lecture — attention and ViT classification, with live PyTorch code |
+| `slides_contrastive.qmd` | Contrastive learning lecture — SimCLR on both backbones |
+| `slides.qmd` | Legacy combined deck (kept for reference) |
+| `train_convnext.py` / `train_vit_cls.py` / `train_contrastive.py` | Training scripts used by the decks |
 | `requirements.txt` | Python dependencies |
+
+### Suggested Lecture Order
+
+1. `slides_vit_convnext_basics.qmd` — 20-minute primer, no code
+2. `slides_convnext.qmd` — Modern CNNs
+3. `slides_vit.qmd` — Vision Transformers
+4. `slides_contrastive.qmd` — Self-supervised pre-training on both
 
 ## Usage
 

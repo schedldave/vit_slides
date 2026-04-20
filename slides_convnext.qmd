@@ -72,6 +72,10 @@ device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 3. Explain why depthwise separable convolutions and inverted bottlenecks work
 4. Train and evaluate a ConvNeXt classifier on real image data
 
+::: {.callout-note appearance="simple"}
+**Prerequisite:** the companion deck `slides_vit_convnext_basics.qmd` introduces residual connections, LayerNorm, GELU, and depthwise / pointwise convolutions at a high level. Skim it first if any of those terms feel new.
+:::
+
 ## Convolution: The Core Operation
 
 :::: {.columns}
