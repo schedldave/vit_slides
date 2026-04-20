@@ -1,0 +1,997 @@
+---
+title: "Vision Transformers: From Attention to Image Classification"
+subtitle: "Building and Training a ViT from Scratch on Fruits-360"
+author: "Computer Vision Lecture"
+date: today
+format:
+  revealjs:
+    theme: default
+    slide-number: true
+    chalkboard: true
+    preview-links: auto
+    code-fold: true
+    code-tools: true
+    fig-align: center
+    transition: slide
+    width: 1600
+    height: 900
+    smaller: true
+    scrollable: true
+    footer: "Vision Transformers | Foundations of Computer Vision"
+execute:
+  echo: true
+  warning: false
+jupyter: python3
+---
+
+```{python}
+#| echo: false
+#| output: false
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import matplotlib.pyplot as plt
+import numpy as np
+from pathlib import Path
+import sys
+sys.path.insert(0, '.')
+
+from train_vit_cls import (
+    VisionTransformerCls,
+    get_eval_transform,
+    extract_features,
+    get_attention_maps,
+    _group_by_mapping,
+    CLASS_GROUPS,
+)
+from torchvision import datasets, transforms as T
+from torch.utils.data import DataLoader
+
+torch.manual_seed(42)
+np.random.seed(42)
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+```
+
+# Part 1: Motivation & Background {background-color="#2c3e50" style="color: white;"}
+
+## Lecture Overview
+
+### What We'll Cover Today
+
+- **Motivation**: Why do we need something beyond CNNs?
+- **Attention Mechanism**: Query, Key, Value — the core building block
+- **Vision Transformer (ViT)**: Assembling a full architecture from attention
+- **Classification**: Training a ViT for image classification on Fruits-360
+- **Visualisation**: Attention maps and learned representations
+
+### Learning Objectives
+
+1. Understand why self-attention enables global interactions between image patches
+2. Implement multi-head self-attention from scratch in PyTorch
+3. Build a complete Vision Transformer architecture
+4. Train and evaluate a ViT classifier on real image data
+
+::: {.notes}
+This lecture focuses on ViT for classification — the simplest and most direct application. Contrastive learning with ViTs is covered in a separate lecture.
+:::
+
+## The Challenge: Why Not Just CNNs?
+
+:::: {.columns}
+
+::: {.column width="50%"}
+
+### CNNs Are Local
+
+- A 3×3 kernel only sees a **3×3 neighborhood**
+- Receptive field grows slowly with depth
+- Two patches far apart **cannot communicate** in early layers
+- Global context requires very deep stacks or large kernels
+
+### The Consequence
+
+- Fine for texture, edges, local patterns
+- Struggles with **long-range dependencies**
+- A pixel in the top-left corner can't easily "talk to" a pixel in the bottom-right
+
+:::
+
+::: {.column width="50%"}
+
+![CNN limitation: far-apart nodes can't interact (Torralba, Isola & Freeman, *Foundations of Computer Vision*, Fig 26.1)](images/transformers_fig-transformers-CNN_limitations.png){width=90%}
+
+:::
+
+::::
+
+::: {.notes}
+This is the fundamental limitation that motivates transformers for vision. CNNs build up global context hierarchically, but transformers give us global context from the very first layer.
+:::
+
+## The Idea of Attention
+
+:::: {.columns}
+
+::: {.column width="55%"}
+
+### Human Visual Attention
+
+- You don't process every pixel equally
+- **Selective focus**: attend to relevant parts of the scene
+- Context-dependent: what you look at depends on the *task*
+
+### Computational Attention
+
+- **Data-dependent** processing weights
+- Instead of fixed kernels, compute weights *from the input*
+- Every patch can attend to every other patch → **global receptive field**
+- Complexity: $O(N^2)$ for $N$ patches, but powerful
+
+### Key Insight
+
+> The weights that mix spatial information should depend on the content, not just the position.
+
+:::
+
+::: {.column width="45%"}
+
+![How attention allocates focus across image regions depending on the query (Torralba, Isola & Freeman, *Foundations of CV*, Fig 26.7)](images/transformers_attention_layer_safari_query_cartoon.png){width=95%}
+
+:::
+
+::::
+
+## Tokens: A New Data Type
+
+:::: {.columns}
+
+::: {.column width="50%"}
+
+### From Pixels to Tokens
+
+1. Split the image into **non-overlapping patches** (e.g. 16×16)
+2. Flatten each patch into a vector
+3. Project through a linear layer → **token embedding**
+
+### Notation
+
+- Image $\mathbf{x} \in \mathbb{R}^{H \times W \times C}$
+- Patch size $p$, number of patches $N = HW / p^2$
+- Token matrix: $\mathbf{T} \in \mathbb{R}^{N \times d}$
+- Each row is a $d$-dimensional token
+
+### Analogy
+
+Think of tokens as **words** in a sentence — each patch is a "visual word" describing a local region of the image.
+
+:::
+
+::: {.column width="50%"}
+
+![Tokenization of an image (Torralba, Isola & Freeman, *Foundations of CV*, Fig 26.2)](images/transformers_fig-transformers-tokenization.png){width=95%}
+
+:::
+
+::::
+
+## Tokens: Code Demo {.smaller}
+
+```{python}
+#| code-fold: show
+def patchify(image, patch_size):
+    """Split a (C, H, W) image tensor into patch tokens."""
+    C, H, W = image.shape
+    assert H % patch_size == 0 and W % patch_size == 0
+    n_h, n_w = H // patch_size, W // patch_size
+    patches = image.reshape(C, n_h, patch_size, n_w, patch_size)
+    patches = patches.permute(1, 3, 0, 2, 4)  # (n_h, n_w, C, p, p)
+    patches = patches.reshape(n_h * n_w, C * patch_size * patch_size)
+    return patches
+
+fake_image = torch.randn(3, 64, 64)
+tokens = patchify(fake_image, patch_size=16)
+print(f"Image shape:  {fake_image.shape}  (C, H, W)")
+print(f"Tokens shape: {tokens.shape}  (N_patches, patch_dim)")
+print(f"  → {tokens.shape[0]} patches, each {tokens.shape[1]}-dimensional")
+```
+
+## Mixing Tokens
+
+:::: {.columns}
+
+::: {.column width="50%"}
+
+### Token Mixing
+
+Given tokens $\mathbf{T}_{\text{in}} \in \mathbb{R}^{N \times d}$, a **token mixer** produces:
+
+$$\mathbf{T}_{\text{out}} = \mathbf{W}\mathbf{T}_{\text{in}}$$
+
+where $\mathbf{W} \in \mathbb{R}^{N \times N}$ controls how tokens combine.
+
+### Interpretation
+
+- Each output token is a **weighted sum** of all input tokens
+- The weight matrix $\mathbf{W}$ determines which tokens interact
+- In a fully connected layer: $\mathbf{W}$ is **learned and fixed**
+- In attention: $\mathbf{W}$ is **computed from the data**
+
+### Comparison
+
+- **FC mixing**: $\mathbf{W}$ is a parameter — same for all inputs
+- **Attention mixing**: $\mathbf{W} = f(\mathbf{T}_{\text{in}})$ — input-dependent
+
+:::
+
+::: {.column width="50%"}
+
+![Token mixing via learned weights (Torralba, Isola & Freeman, *Foundations of CV*, Fig 26.4)](images/transformers_lin_comb_neurons_vs_tokens.png){width=95%}
+
+:::
+
+::::
+
+## Modifying Tokens: Per-Token Nonlinearity
+
+### Tokenwise MLP
+
+After mixing tokens (combining spatial info), we process **each token independently**:
+
+$$\mathbf{t}_i^{\text{out}} = \text{MLP}(\mathbf{t}_i^{\text{in}}) \quad \forall \, i = 1, \ldots, N$$
+
+:::: {.columns}
+
+::: {.column width="50%"}
+
+### Structure
+
+- Two linear layers with a nonlinearity
+- **Expansion ratio**: hidden dim = $r \times d$ (typically $r = 4$)
+- Applied identically to every token
+
+$$\text{MLP}(\mathbf{t}) = \mathbf{W}_2 \, \sigma(\mathbf{W}_1 \mathbf{t} + \mathbf{b}_1) + \mathbf{b}_2$$
+
+:::
+
+::: {.column width="50%"}
+
+### Analogy to CNNs
+
+- Token mixing ↔ spatial convolution (mixing locations)
+- Tokenwise MLP ↔ **1×1 convolution** (mixing channels)
+- ReLU nonlinearity ↔ GELU nonlinearity
+
+![Neural nets vs token nets (Torralba, Isola & Freeman, *Foundations of CV*, Fig 26.5)](images/transformers_neural_nets_vs_token_nets.png){width=90%}
+
+:::
+
+::::
+
+## Summary: The Two Operations
+
+### Transformers alternate between two operations:
+
+| Operation | What it does | Analogy |
+|-----------|-------------|---------|
+| **Token Mixing** | Combine information across positions | Spatial convolution |
+| **Token Modification** | Transform each token independently | 1×1 convolution / ReLU |
+
+### The key question:
+
+> How should we compute the mixing weights $\mathbf{W}$?
+
+**Answer**: The **attention mechanism** — computing $\mathbf{W}$ from the data itself.
+
+# Part 2: The Attention Mechanism {background-color="#2c3e50" style="color: white;"}
+
+## Attention Layer Overview
+
+:::: {.columns}
+
+::: {.column width="50%"}
+
+### Fixed vs Data-Dependent Weights
+
+**Fully Connected Layer:**
+
+- Weight matrix $\mathbf{W}$ is a **learned parameter**
+- Same mixing for all inputs
+- $\mathbf{T}_{\text{out}} = \mathbf{W} \, \mathbf{T}_{\text{in}}$
+
+**Attention Layer:**
+
+- Weight matrix $\mathbf{A}$ is **computed from input**
+- Different mixing for different inputs
+- $\mathbf{A} = f(\mathbf{T}_{\text{in}})$
+- $\mathbf{T}_{\text{out}} = \mathbf{A} \, \mathbf{T}_{\text{in}}$
+
+### Why This Matters
+
+The network can learn to **dynamically route information** based on what it sees, not just where things are.
+
+:::
+
+::: {.column width="50%"}
+
+![FC vs Attention layers (Torralba, Isola & Freeman, *Foundations of CV*, Fig 26.6)](images/transformers_fc_vs_attn.png){width=95%}
+
+:::
+
+::::
+
+## Query-Key-Value Attention {.smaller}
+
+:::: {.columns}
+
+::: {.column width="50%"}
+
+### The Database Analogy
+
+Think of a **key-value store** (like a dictionary):
+
+1. You submit a **query** $\mathbf{q}$
+2. It is compared against all **keys** $\mathbf{k}_j$
+3. The best-matching keys' **values** $\mathbf{v}_j$ are retrieved
+
+### Computing Q, K, V
+
+Each token $\mathbf{t}$ produces all three roles:
+
+$$\mathbf{q}_i = \mathbf{W}_q \, \mathbf{t}_i, \quad \mathbf{k}_i = \mathbf{W}_k \, \mathbf{t}_i, \quad \mathbf{v}_i = \mathbf{W}_v \, \mathbf{t}_i$$
+
+### Similarity Scores
+
+$$s_{ij} = \mathbf{q}_i^\top \mathbf{k}_j$$
+
+### Attention Weights (via softmax)
+
+$$a_{ij} = \frac{e^{s_{ij}}}{\sum_{l} e^{s_{il}}}$$
+
+:::
+
+::: {.column width="50%"}
+
+![QKV Attention mechanics (Torralba, Isola & Freeman, *Foundations of CV*, Fig 26.8)](images/transformers_attn_arch1.png){width=95%}
+
+### Output for token $i$:
+
+$$\mathbf{t}_i^{\text{out}} = \sum_j a_{ij} \, \mathbf{v}_j$$
+
+A **weighted average** of all values, where the weights depend on query-key similarity.
+
+:::
+
+::::
+
+## Self-Attention: The Full Equation
+
+:::: {.columns}
+
+::: {.column width="50%"}
+
+### Matrix Form
+
+All tokens submit queries and serve as keys/values simultaneously:
+
+$$\mathbf{Q} = \mathbf{T}\mathbf{W}_q, \quad \mathbf{K} = \mathbf{T}\mathbf{W}_k, \quad \mathbf{V} = \mathbf{T}\mathbf{W}_v$$
+
+### Scaled Dot-Product Attention
+
+$$\mathbf{A} = \text{softmax}\!\left(\frac{\mathbf{Q}\mathbf{K}^\top}{\sqrt{m}}\right)$$
+
+$$\mathbf{T}_{\text{out}} = \mathbf{A}\mathbf{V}$$
+
+where $m$ is the head dimension (scaling prevents softmax saturation).
+
+### Dimensions
+
+- $\mathbf{Q}, \mathbf{K} \in \mathbb{R}^{N \times m}$, $\mathbf{V} \in \mathbb{R}^{N \times d}$, $\mathbf{A} \in \mathbb{R}^{N \times N}$
+- $\mathbf{T}_{\text{out}} \in \mathbb{R}^{N \times d}$
+
+:::
+
+::: {.column width="50%"}
+
+![Self-attention layer expanded — queries matched against keys produce scalar weights (Torralba, Isola & Freeman, *Foundations of CV*, Fig 26.10)](images/transformers_attn_arch2.png){width=95%}
+
+:::
+
+::::
+
+## Self-Attention: Intuition
+
+:::: {.columns}
+
+::: {.column width="50%"}
+
+### What Does It Learn?
+
+Consider an image of a safari scene:
+
+- A patch containing an **impala** submits a query
+- It attends most strongly to **other impala patches**
+- The output token aggregates impala information from across the image
+
+### Properties
+
+- **Global**: every patch can attend to every other
+- **Content-based**: what you attend to depends on *what you see*
+- **Soft**: attention weights are continuous (not hard selection)
+- **Differentiable**: end-to-end trainable
+
+:::
+
+::: {.column width="50%"}
+
+![Self-attention intuition — an impala patch attends to related patches (Torralba, Isola & Freeman, *Foundations of CV*, Fig 26.11)](images/transformers_attention_layer_cartoon.png){width=95%}
+
+:::
+
+::::
+
+## Self-Attention Maps: A Visual Example
+
+![Self-attention maps on a safari image — each map shows one row of $\mathbf{A}$ reshaped to image dimensions. Tokens attend to patches with similar color/content. (Torralba, Isola & Freeman, *Foundations of CV*, Fig 26.12)](images/transformers_transformers_attn_ex.png){width=85%}
+
+### Observation
+
+In this example (Fig 26.12), query and key vectors are simply the **mean patch color** — no learning is involved. Yet color-based matching already groups visually coherent regions: sky patches attend to other sky patches, zebra patches to other zebra patches. In a trained model, these attention patterns become truly semantic.
+
+## Multi-Head Self-Attention (MSA)
+
+### Why Multiple Heads?
+
+A single attention head computes **one notion of similarity**. But tokens may relate in **multiple ways**:
+
+- Spatial proximity
+- Color similarity
+- Semantic category
+- Part-whole relationships
+
+### Multi-Head Mechanism
+
+Run $h$ attention heads in parallel, each with its own $\mathbf{W}_q^{(k)}, \mathbf{W}_k^{(k)}, \mathbf{W}_v^{(k)}$:
+
+$$\text{head}_k = \text{Attention}(\mathbf{T}\mathbf{W}_q^{(k)}, \, \mathbf{T}\mathbf{W}_k^{(k)}, \, \mathbf{T}\mathbf{W}_v^{(k)})$$
+
+$$\text{MSA}(\mathbf{T}) = \text{Concat}(\text{head}_1, \ldots, \text{head}_h) \, \mathbf{W}_o$$
+
+### Efficiency
+
+- Head dimension $m = d / h$ → total computation is the **same** as single-head
+- $\mathbf{W}_o \in \mathbb{R}^{d \times d}$ projects the concatenated heads back
+
+## Code: Multi-Head Self-Attention {.smaller .scrollable}
+
+```{python}
+#| code-fold: show
+class MultiHeadSelfAttention(nn.Module):
+    def __init__(self, embed_dim, num_heads):
+        super().__init__()
+        self.num_heads = num_heads
+        self.head_dim = embed_dim // num_heads
+        assert embed_dim % num_heads == 0, "embed_dim must be divisible by num_heads"
+
+        self.qkv = nn.Linear(embed_dim, 3 * embed_dim)
+        self.proj = nn.Linear(embed_dim, embed_dim)
+        self.scale = self.head_dim ** -0.5
+
+    def forward(self, x):
+        B, N, D = x.shape
+        qkv = self.qkv(x).reshape(B, N, 3, self.num_heads, self.head_dim)
+        qkv = qkv.permute(2, 0, 3, 1, 4)  # (3, B, heads, N, head_dim)
+        q, k, v = qkv.unbind(0)
+
+        attn = (q @ k.transpose(-2, -1)) * self.scale  # (B, heads, N, N)
+        attn = attn.softmax(dim=-1)
+
+        x = (attn @ v).transpose(1, 2).reshape(B, N, D)
+        return self.proj(x), attn
+
+msa = MultiHeadSelfAttention(embed_dim=64, num_heads=4)
+tokens = torch.randn(1, 25, 64)  # 1 image, 25 patches (5×5 grid), 64-dim
+
+out, attn_weights = msa(tokens)
+print(f"Input shape:      {tokens.shape}   (batch, patches, embed_dim)")
+print(f"Output shape:     {out.shape}   (batch, patches, embed_dim)")
+print(f"Attention shape:  {attn_weights.shape}   (batch, heads, patches, patches)")
+```
+
+## Visualizing Attention Weights {.smaller}
+
+```{python}
+fig, axes = plt.subplots(1, 4, figsize=(16, 4))
+for i in range(4):
+    ax = axes[i]
+    attn_map = attn_weights[0, i].detach().numpy()
+    im = ax.imshow(attn_map, cmap='magma', vmin=0, vmax=attn_map.max())
+    ax.set_title(f"Head {i+1}", fontsize=14)
+    ax.set_xlabel("Key position")
+    if i == 0:
+        ax.set_ylabel("Query position")
+fig.colorbar(im, ax=axes, shrink=0.8, label="Attention weight")
+fig.suptitle("Attention Weights per Head (random init)", fontsize=16, y=1.02)
+plt.tight_layout()
+plt.show()
+```
+
+# Part 3: The Full ViT Architecture {background-color="#2c3e50" style="color: white;"}
+
+## The Transformer Block
+
+:::: {.columns}
+
+::: {.column width="50%"}
+
+### Block Structure
+
+Each transformer block applies:
+
+1. **LayerNorm** → Multi-Head Self-Attention → **Residual**
+2. **LayerNorm** → MLP → **Residual**
+
+$$\mathbf{T}' = \mathbf{T} + \text{MSA}(\text{LN}(\mathbf{T}))$$
+$$\mathbf{T}_{\text{out}} = \mathbf{T}' + \text{MLP}(\text{LN}(\mathbf{T}'))$$
+
+### Why Residual Connections?
+
+- Enable gradient flow through deep networks
+- Each block makes an **incremental update**
+- The identity path preserves information
+
+### Why LayerNorm (not BatchNorm)?
+
+- Normalizes across the **feature dimension** per token
+- Independent of batch size → stable training
+
+:::
+
+::: {.column width="50%"}
+
+![Transformer architecture vs MLP — same alternating pattern of mixing and nonlinearity (Torralba, Isola & Freeman, *Foundations of CV*, Fig 26.13)](images/transformers_transformer_vs_MLP.png){width=75%}
+
+![ViT Architecture with residual connections and normalization (Torralba, Isola & Freeman, *Foundations of CV*, Fig 26.14)](images/transformers_ViT_arch.png){width=75%}
+
+:::
+
+::::
+
+## Permutation Equivariance
+
+:::: {.columns}
+
+::: {.column width="50%"}
+
+### A Surprising Property
+
+Self-attention treats tokens as a **set**, not a sequence:
+
+$$\pi(\text{MSA}(\mathbf{T})) = \text{MSA}(\pi(\mathbf{T}))$$
+
+If you shuffle the input patches, the output patches shuffle in the same way.
+
+### Why?
+
+- Attention weights depend on **content**, not position
+- $\mathbf{Q}\mathbf{K}^\top$ is a pairwise similarity — order doesn't matter
+- No spatial inductive bias built in
+
+### Implications
+
+- The model **doesn't know** where patches are
+- We need to **explicitly add** spatial information → **Positional encodings**
+
+:::
+
+::: {.column width="50%"}
+
+![Permutation equivariance — shuffling input patches produces correspondingly shuffled outputs (Torralba, Isola & Freeman, *Foundations of CV*, Fig 26.15)](images/transformers_permutation_equivariance.png){width=95%}
+
+:::
+
+::::
+
+## Positional Encodings
+
+### Adding Spatial Information
+
+Since attention is permutation-equivariant, we inject position information into the tokens:
+
+$$\mathbf{t}_i \leftarrow \mathbf{t}_i + \mathbf{p}_i$$
+
+:::: {.columns}
+
+::: {.column width="50%"}
+
+### Sinusoidal Encodings
+
+Fixed, deterministic functions of position:
+
+$$p_x = [\sin(x), \sin(x/B), \sin(x/B^2), \ldots]$$
+
+- Each frequency captures a different spatial scale
+- No learned parameters
+- Can generalize to unseen positions
+
+### Learnable Encodings
+
+- Each position gets a **learned vector** $\mathbf{p}_i$
+- More flexible, but fixed to training resolution
+- **ViT uses learnable positional encodings** by default
+
+:::
+
+::: {.column width="50%"}
+
+![Positional codes — sinusoidal encoding at multiple frequencies (Torralba, Isola & Freeman, *Foundations of CV*, Fig 26.20)](images/transformers_positional_codes.png){width=95%}
+
+:::
+
+::::
+
+## Positional Encodings: Code Demo {.smaller .scrollable}
+
+```{python}
+#| code-fold: show
+import torch
+import torch.nn as nn
+import matplotlib.pyplot as plt
+import numpy as np
+
+embed_dim = 64
+num_patches = 100  # 10×10 grid
+grid_size = 10
+
+# --- Sinusoidal positional encoding ---
+def sinusoidal_encoding(num_positions, d_model):
+    pe = torch.zeros(num_positions, d_model)
+    position = torch.arange(0, num_positions, dtype=torch.float).unsqueeze(1)
+    div_term = torch.exp(torch.arange(0, d_model, 2).float() * (-np.log(10000.0) / d_model))
+    pe[:, 0::2] = torch.sin(position * div_term)
+    pe[:, 1::2] = torch.cos(position * div_term)
+    return pe
+
+sin_pe = sinusoidal_encoding(num_patches, embed_dim)
+
+# --- Learnable positional encoding (what ViT uses) ---
+learnable_pe = nn.Parameter(torch.randn(1, num_patches, embed_dim) * 0.02)
+
+# Visualise: cosine similarity between position embeddings
+# Nearby patches should have similar encodings
+sin_sim = torch.cosine_similarity(
+    sin_pe.unsqueeze(0), sin_pe.unsqueeze(1), dim=-1
+)
+
+fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5))
+im1 = ax1.imshow(sin_sim.numpy(), cmap='RdBu_r', vmin=-1, vmax=1)
+ax1.set_title("Sinusoidal: pairwise cosine similarity", fontsize=13)
+ax1.set_xlabel("Patch index")
+ax1.set_ylabel("Patch index")
+fig.colorbar(im1, ax=ax1, shrink=0.8)
+
+# For learnable: show the raw encoding matrix
+im2 = ax2.imshow(learnable_pe[0].detach().numpy().T, cmap='RdBu_r', aspect='auto')
+ax2.set_title("Learnable pos. encoding (random init)", fontsize=13)
+ax2.set_xlabel("Patch index (0–99)")
+ax2.set_ylabel("Embedding dimension")
+fig.colorbar(im2, ax=ax2, shrink=0.8)
+
+fig.suptitle("Positional Encodings for a 10×10 Patch Grid", fontsize=15, y=1.02)
+plt.tight_layout()
+plt.show()
+print(f"Sinusoidal PE shape:  {sin_pe.shape}  (num_patches, embed_dim)")
+print(f"Learnable PE shape:   {learnable_pe.shape}  (1, num_patches, embed_dim)")
+print(f"\nIn ViT: tokens = patch_embeddings + pos_embed   ← added element-wise")
+```
+
+### Key point: without positional encodings, shuffling the patches produces the same output. The `pos_embed` parameter is **added** to every token so the transformer knows *where* each patch came from.
+
+## CNNs vs Transformers: Key Differences
+
+:::: {.columns}
+
+::: {.column width="55%"}
+
+| | **CNN** | **Transformer** |
+|---|---------|----------------|
+| **Basic operation** | Convolution (spatial kernel) | Self-attention (global) |
+| **Receptive field** | Local → grows with depth | Global from layer 1 |
+| **Weight sharing** | Spatial (translation equiv.) | None (permutation equiv.) |
+| **Spatial bias** | Strong (kernel structure) | Weak (positional encoding) |
+| **Compute** | $O(k^2 \cdot N)$ per layer | $O(N^2 \cdot d)$ per layer |
+| **Data efficiency** | Good (strong inductive bias) | Needs more data |
+| **Scalability** | Saturates with scale | Scales well with data + compute |
+
+### The Trend
+
+Modern architectures often **combine** both: CNN stems + transformer bodies.
+
+:::
+
+::: {.column width="45%"}
+
+![Comparing FC, convolutional, and self-attention weight matrices — structure reveals their inductive biases (Torralba, Isola & Freeman, *Foundations of CV*, Fig 26.21)](images/transformers_affine_layer_comparison.png){width=95%}
+
+:::
+
+::::
+
+## Code: Building a Complete ViT for Classification {.smaller .scrollable}
+
+```{python}
+#| code-fold: show
+class TransformerBlock(nn.Module):
+    def __init__(self, embed_dim, num_heads, mlp_ratio=4.0):
+        super().__init__()
+        self.norm1 = nn.LayerNorm(embed_dim)
+        self.attn = MultiHeadSelfAttention(embed_dim, num_heads)
+        self.norm2 = nn.LayerNorm(embed_dim)
+        mlp_hidden = int(embed_dim * mlp_ratio)
+        self.mlp = nn.Sequential(
+            nn.Linear(embed_dim, mlp_hidden),
+            nn.GELU(),
+            nn.Linear(mlp_hidden, embed_dim),
+        )
+
+    def forward(self, x):
+        attn_out, _ = self.attn(self.norm1(x))
+        x = x + attn_out
+        x = x + self.mlp(self.norm2(x))
+        return x
+
+
+class VisionTransformer(nn.Module):
+    def __init__(self, img_size=100, patch_size=10, in_channels=3,
+                 embed_dim=256, depth=6, num_heads=8, mlp_ratio=4.0,
+                 num_classes=10):
+        super().__init__()
+        self.patch_size = patch_size
+        num_patches = (img_size // patch_size) ** 2
+        patch_dim = in_channels * patch_size * patch_size
+
+        self.patch_embed = nn.Linear(patch_dim, embed_dim)
+        self.cls_token = nn.Parameter(torch.randn(1, 1, embed_dim) * 0.02)
+        self.pos_embed = nn.Parameter(torch.randn(1, num_patches + 1, embed_dim) * 0.02)
+
+        self.blocks = nn.Sequential(*[
+            TransformerBlock(embed_dim, num_heads, mlp_ratio)
+            for _ in range(depth)
+        ])
+        self.norm = nn.LayerNorm(embed_dim)
+        # Classification head: CLS token → class logits
+        self.head = nn.Linear(embed_dim, num_classes)
+
+    def patchify(self, x):
+        B, C, H, W = x.shape
+        p = self.patch_size
+        x = x.reshape(B, C, H // p, p, W // p, p)
+        x = x.permute(0, 2, 4, 1, 3, 5).reshape(B, -1, C * p * p)
+        return x
+
+    def forward(self, x):
+        x = self.patchify(x)               # (B,C,H,W) → (B, N, patch_dim)
+        x = self.patch_embed(x)             # (B, N, embed_dim)
+        cls = self.cls_token.expand(x.shape[0], -1, -1)
+        x = torch.cat([cls, x], dim=1)     # prepend [CLS] → (B, N+1, embed_dim)
+        x = x + self.pos_embed              # ← ADD positional encoding!
+        x = self.blocks(x)
+        x = self.norm(x)
+        cls_features = x[:, 0]             # CLS token representation
+        logits = self.head(cls_features)   # classify directly
+        return logits
+
+model = VisionTransformer(
+    img_size=100, patch_size=10, in_channels=3,
+    embed_dim=256, depth=6, num_heads=8, num_classes=10
+)
+total_params = sum(p.numel() for p in model.parameters())
+pe_params = model.pos_embed.numel()
+print(f"ViT Classification Architecture:")
+print(f"  Image size:   100×100")
+print(f"  Patch size:   10×10  →  {(100//10)**2} patches + 1 CLS token")
+print(f"  Embed dim:    256")
+print(f"  Depth:        6 transformer blocks")
+print(f"  Heads:        8")
+print(f"  Pos embed:    {model.pos_embed.shape}  ({pe_params:,} params)")
+print(f"  Output:       10 classes")
+print(f"  Total params: {total_params:,}")
+
+dummy = torch.randn(2, 3, 100, 100)
+logits = model(dummy)
+print(f"\nForward pass:  input {dummy.shape} → logits {logits.shape}")
+print(f"Predicted classes: {logits.argmax(dim=1).tolist()}")
+```
+
+# Part 4: Training ViT on Fruits-360 {background-color="#2c3e50" style="color: white;"}
+
+## The Fruits-360 Dataset
+
+:::: {.columns}
+
+::: {.column width="50%"}
+
+### Overview
+
+- **174,700** images across train + test
+- **251** fruit/vegetable classes
+- **100×100** pixels, white background
+- Clean, well-curated dataset
+
+### Why Fruits-360?
+
+- Small image size → fast training
+- Many classes → tests model quality
+- Visually diverse → interesting attention patterns
+- Perfect for demonstrating ViT classification
+
+:::
+
+::: {.column width="50%"}
+
+```{python}
+#| fig-cap: "Sample Fruits-360 images from our training subset"
+dataset_viz = datasets.ImageFolder(
+    "data/Training",
+    transform=T.Compose([T.Resize((100, 100)), T.ToTensor()])
+)
+dataset_viz = _group_by_mapping(dataset_viz, CLASS_GROUPS)
+class_names = dataset_viz.classes
+
+fig, axes = plt.subplots(2, 5, figsize=(14, 6))
+shown_classes = set()
+idx = 0
+for ax in axes.flat:
+    while idx < len(dataset_viz):
+        img, label = dataset_viz[idx]
+        idx += 1
+        if label not in shown_classes or len(shown_classes) == len(class_names):
+            shown_classes.add(label)
+            ax.imshow(img.permute(1, 2, 0).numpy())
+            ax.set_title(class_names[label], fontsize=10)
+            ax.axis('off')
+            break
+fig.suptitle("Fruits-360 Training Subset (10 Grouped Classes)", fontsize=16)
+plt.tight_layout()
+plt.show()
+```
+
+:::
+
+::::
+
+## Training Setup
+
+### Architecture & Hyperparameters
+
+| Parameter | Value | Rationale |
+|-----------|-------|-----------|
+| Image size | 100×100 | Native Fruits-360 resolution |
+| Patch size | 10×10 | → 100 patches + 1 CLS token |
+| Embed dim | 256 | Good capacity for 10 classes |
+| Depth | 6 blocks | Standard ViT-Small depth |
+| Heads | 8 | 32-dim per head |
+| Classes | 10 | Subset of Fruits-360 |
+| Batch size | 128 | Good GPU utilisation |
+| Loss | Cross-entropy | Standard classification |
+| Optimizer | AdamW | lr=3e-4, weight decay=0.05 |
+| Schedule | Cosine annealing | Smooth LR decay |
+| Epochs | 30 | Sufficient for convergence |
+
+### Training Objective
+
+Standard supervised classification: the CLS token is projected through a linear layer to produce class logits, trained with cross-entropy loss.
+
+## Training Results {.smaller .scrollable}
+
+![ViT training and validation accuracy on Fruits-360](results_vit/accuracy.png){width=90%}
+
+## Confusion Matrix {.smaller .scrollable}
+
+![Confusion matrix on Fruits-360 test set](results_vit/confusion_matrix.png){width=80%}
+
+## Attention Map Visualisation {.smaller .scrollable}
+
+![CLS token attention maps on real Fruits-360 images](results_vit/attention_maps.png){width=90%}
+
+::: {.notes}
+These attention maps show where the CLS token focuses for each fruit image. The model learns to attend to the object rather than the background, demonstrating that ViTs develop meaningful spatial attention even when trained for classification.
+:::
+
+# Part 5: Discussion & Conclusion {background-color="#2c3e50" style="color: white;"}
+
+## What We Learned
+
+### Vision Transformers for Classification
+
+- ViTs tokenize images into patches and process them with **self-attention**
+- Self-attention computes **data-dependent** mixing weights via Query-Key-Value
+- Multi-head attention captures **multiple relationship types** simultaneously
+- Positional encodings inject spatial structure into the permutation-equivariant architecture
+- The **CLS token** aggregates global information for classification
+
+### Classification Pipeline
+
+1. Split image into patches → embed as tokens
+2. Prepend CLS token, add positional encodings
+3. Pass through N transformer blocks
+4. Take CLS token output → linear layer → class logits
+5. Train with cross-entropy loss
+
+### Key Observation
+
+> The attention mechanism gives ViTs a global receptive field from layer one, enabling direct long-range interactions that CNNs must build up gradually.
+
+## Limitations & Future Directions
+
+:::: {.columns}
+
+::: {.column width="50%"}
+
+### Current Limitations
+
+- **Data hungry**: ViTs need large datasets or strong augmentation to outperform CNNs
+- **Quadratic cost**: self-attention is $O(N^2)$ in the number of patches
+- **No hierarchical features**: vanilla ViT uses a single resolution throughout
+- **Positional encoding**: fixed to training resolution
+
+:::
+
+::: {.column width="50%"}
+
+### Active Research Directions
+
+- **Efficient attention**: linear attention, sparse attention, flash attention
+- **Hierarchical ViTs**: Swin Transformer, PVT — multi-scale processing
+- **Hybrid architectures**: CNN stems + transformer bodies
+- **Self-supervised pre-training**: contrastive learning, masked autoencoders
+- **Scaling laws**: ViTs scale remarkably with data and compute
+
+:::
+
+::::
+
+## References & Further Reading
+
+### Foundational Papers
+
+1. Vaswani et al., **"Attention Is All You Need"** (NeurIPS 2017)
+   — Introduced the transformer architecture for NLP
+
+2. Dosovitskiy et al., **"An Image Is Worth 16×16 Words"** (ICLR 2021)
+   — Vision Transformer (ViT): applying transformers directly to image patches
+
+### Textbook
+
+3. Torralba, Isola & Freeman, **"Foundations of Computer Vision"** (MIT Press)
+   — Chapter 26: Transformers
+
+### Dataset
+
+4. Horea Mureşan & Mihai Oltean, **"Fruit Recognition from Images using Deep Learning"** (2018)
+   — Fruits-360 dataset
+
+### Further Reading
+
+5. Liu et al., "Swin Transformer" (ICCV 2021) — Hierarchical ViT with shifted windows
+6. Touvron et al., "Training data-efficient image transformers (DeiT)" (ICML 2021) — ViT training recipes
+
+## Questions? {.center}
+
+### Thank you!
+
+<br>
+
+#### Key Takeaways
+
+1. Self-attention gives transformers a **global receptive field** from layer one
+2. **QKV attention** computes data-dependent weights via query-key similarity
+3. ViTs split images into patches and process them as token sequences
+4. The **CLS token** aggregates information for classification via a linear head
+5. Attention maps reveal what the model focuses on per image
+
+<br>
+
+::: {.callout-tip}
+## Try it yourself!
+Run `python train_vit_cls.py --epochs 30` to train your own ViT classifier on Fruits-360.
+:::

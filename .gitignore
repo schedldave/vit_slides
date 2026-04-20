@@ -2,8 +2,23 @@ data/
 __pycache__/
 *.pyc
 .ipynb_checkpoints/
+
+# Quarto / Reveal compiled slide output
+slides*.html
 slides_files/
-slides.html
+slides_*_files/
 .quarto/
 _freeze/
+
+# Exported / executed notebook copies
+evaluate_*_out.ipynb
+
+# Training logs and evaluation output dirs
+log_*.txt
+results/
+results_*/
+
+# Model checkpoints (large binaries; regenerate via training)
+checkpoints/*.pth
+
 .mypy_cache/

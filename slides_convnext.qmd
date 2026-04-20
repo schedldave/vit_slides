@@ -1,0 +1,617 @@
+---
+title: "Modern CNNs: From ResNet to ConvNeXt"
+subtitle: "Building a ConvNeXt from Scratch on Fruits-360"
+author: "Computer Vision Lecture"
+date: today
+format:
+  revealjs:
+    theme: default
+    slide-number: true
+    chalkboard: true
+    preview-links: auto
+    code-fold: true
+    code-tools: true
+    fig-align: center
+    transition: slide
+    width: 1600
+    height: 900
+    smaller: true
+    scrollable: true
+    footer: "Modern CNNs | Foundations of Computer Vision"
+execute:
+  echo: true
+  warning: false
+jupyter: python3
+---
+
+```{python}
+#| echo: false
+#| output: false
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import matplotlib.pyplot as plt
+import numpy as np
+from pathlib import Path
+import sys
+sys.path.insert(0, '.')
+
+from train_convnext import (
+    SimpleConvNeXt,
+    ConvNeXtBlock,
+    get_eval_transform,
+    extract_features,
+    get_feature_maps,
+    _group_by_mapping,
+    CLASS_GROUPS,
+)
+from torchvision import datasets, transforms as T
+from torch.utils.data import DataLoader
+
+torch.manual_seed(42)
+np.random.seed(42)
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+```
+
+# Part 1: CNN Fundamentals Refresher {background-color="#2c3e50" style="color: white;"}
+
+## Lecture Overview
+
+### What We'll Cover Today
+
+- **CNN Refresher**: convolution, pooling, feature hierarchies
+- **From ResNet to Modern CNNs**: what changed and why
+- **ConvNeXt**: "A ConvNet for the 2020s" — key design principles
+- **Building ConvNeXt from Scratch**: depthwise convolutions, inverted bottleneck, LayerNorm
+- **Live Demo**: training on Fruits-360 classification
+
+### Learning Objectives
+
+1. Understand how modern CNN design was influenced by Vision Transformers
+2. Implement a ConvNeXt block from scratch in PyTorch
+3. Explain why depthwise separable convolutions and inverted bottlenecks work
+4. Train and evaluate a ConvNeXt classifier on real image data
+
+## Convolution: The Core Operation
+
+:::: {.columns}
+
+::: {.column width="50%"}
+
+### Spatial Convolution
+
+A convolutional layer applies a **learned kernel** $\mathbf{W} \in \mathbb{R}^{k \times k \times C_{\text{in}}}$ across spatial positions:
+
+$$(\mathbf{W} * \mathbf{x})[i, j] = \sum_{m,n} \mathbf{W}[m, n] \cdot \mathbf{x}[i+m, j+n]$$
+
+### Key Properties
+
+- **Translation equivariance**: same kernel everywhere
+- **Local receptive field**: each output depends on a $k \times k$ neighbourhood
+- **Weight sharing**: dramatically reduces parameters vs fully connected layers
+- **Hierarchical features**: early layers detect edges → deeper layers detect objects
+
+:::
+
+::: {.column width="50%"}
+
+### Standard CNN Block (Pre-2020)
+
+```
+Conv 3×3 → BatchNorm → ReLU → Conv 3×3 → BatchNorm → ReLU
+     ↓                                                  ↓
+     └──────────────── Residual connection ──────────────┘
+```
+
+### Typical Architecture
+
+1. **Stem**: 7×7 conv + max pool (aggressive downsampling)
+2. **Body**: repeated residual blocks at increasing channel width
+3. **Head**: global average pooling → linear classifier
+
+:::
+
+::::
+
+## The ResNet Legacy
+
+:::: {.columns}
+
+::: {.column width="50%"}
+
+### ResNet (2015) — The Baseline
+
+ResNets dominated computer vision for years:
+
+- **Residual connections**: $\mathbf{x}_{\text{out}} = \mathbf{x}_{\text{in}} + f(\mathbf{x}_{\text{in}})$
+- **Bottleneck blocks**: 1×1 → 3×3 → 1×1 convolutions
+- **BatchNorm** after every convolution
+- **ReLU** activations throughout
+
+### But Then Transformers Arrived...
+
+In 2020–2021, Vision Transformers began outperforming CNNs on ImageNet. This raised a question:
+
+> Is the transformer architecture inherently superior, or have CNNs simply not been modernised?
+
+:::
+
+::: {.column width="50%"}
+
+### ResNet Bottleneck Block
+
+```
+Input (256 channels)
+  ↓
+Conv 1×1 → BN → ReLU    (shrink to 64)
+  ↓
+Conv 3×3 → BN → ReLU    (spatial mixing)
+  ↓
+Conv 1×1 → BN → ReLU    (expand to 256)
+  ↓
++ Residual ──────────────
+  ↓
+Output (256 channels)
+```
+
+**Observation**: The bottleneck **shrinks** channels, does spatial work, then **expands** back. ConvNeXt will reverse this.
+
+:::
+
+::::
+
+# Part 2: From ResNet to ConvNeXt {background-color="#2c3e50" style="color: white;"}
+
+## The ConvNeXt Paper
+
+### "A ConvNet for the 2020s" (Liu et al., CVPR 2022)
+
+The key insight: systematically **modernise** a standard ResNet by adopting design decisions from Vision Transformers — one change at a time.
+
+| Step | Change | Inspiration |
+|------|--------|-------------|
+| 1 | Patchify stem (4×4 stride-4 conv) | ViT patch embedding |
+| 2 | Inverted bottleneck (expand then shrink) | Transformer MLP ratio 4× |
+| 3 | Large depthwise kernels (7×7) | ViT's global mixing ≈ large receptive field |
+| 4 | Replace BatchNorm with LayerNorm | Transformer uses LayerNorm |
+| 5 | Replace ReLU with GELU | Transformer uses GELU |
+| 6 | Fewer activation & normalisation layers | Transformer: only 1 norm + 1 act per sub-block |
+
+### Result
+
+Each change brings measurable improvement. Together, ConvNeXt matches or exceeds Swin Transformer at all model scales — proving CNNs can compete when modernised.
+
+## Step 1: Patchify Stem
+
+:::: {.columns}
+
+::: {.column width="50%"}
+
+### Traditional Stem
+
+```python
+# ResNet stem: aggressive downsampling
+nn.Conv2d(3, 64, kernel_size=7, stride=2, padding=3)
+nn.BatchNorm2d(64)
+nn.ReLU()
+nn.MaxPool2d(kernel_size=3, stride=2, padding=1)
+# → 4× downsampling via conv + pool
+```
+
+### ConvNeXt Stem
+
+```python
+# Patchify stem: non-overlapping patches
+nn.Conv2d(3, 96, kernel_size=4, stride=4)
+nn.LayerNorm(...)
+# → 4× downsampling via single strided conv
+```
+
+:::
+
+::: {.column width="50%"}
+
+### Why?
+
+- ViT splits images into non-overlapping patches (e.g. 16×16)
+- This is equivalent to a strided convolution with `kernel_size = stride`
+- Cleaner, simpler downsampling
+- No overlapping receptive fields in the first layer
+
+### Connection to ViT
+
+The patchify stem is **exactly** what ViT does with its `PatchEmbedding`:
+
+$$\text{Conv2d}(3, d, k{=}p, s{=}p) \equiv \text{Linear}(C \cdot p^2, d) \text{ on patches}$$
+
+:::
+
+::::
+
+## Step 2: Inverted Bottleneck
+
+:::: {.columns}
+
+::: {.column width="50%"}
+
+### ResNet: Shrink → Work → Expand
+
+```
+Input (256-dim)
+  ↓ Conv 1×1 → 64-dim     (shrink ¼)
+  ↓ Conv 3×3 → 64-dim     (spatial work)
+  ↓ Conv 1×1 → 256-dim    (expand 4×)
+Output + residual
+```
+
+### ConvNeXt: Work → Expand → Shrink
+
+```
+Input (96-dim)
+  ↓ DWConv 7×7 → 96-dim   (spatial work)
+  ↓ Linear → 384-dim       (expand 4×)
+  ↓ GELU
+  ↓ Linear → 96-dim        (shrink ¼)
+Output + residual
+```
+
+:::
+
+::: {.column width="50%"}
+
+### Why Inverted?
+
+The Transformer MLP block expands the hidden dimension by 4×:
+
+$$\text{MLP}(\mathbf{x}) = \mathbf{W}_2 \, \sigma(\mathbf{W}_1 \mathbf{x})$$
+
+where $\mathbf{W}_1 \in \mathbb{R}^{4d \times d}$ and $\mathbf{W}_2 \in \mathbb{R}^{d \times 4d}$.
+
+ConvNeXt adopts this pattern: the **spatial mixing** (depthwise conv) happens at the **narrow** dimension, then the **channel mixing** (pointwise convs) expands and compresses.
+
+### Benefit
+
+More capacity in the channel-mixing layers (where most computation happens), while keeping spatial mixing lightweight.
+
+:::
+
+::::
+
+## Step 3: Depthwise Separable Convolution
+
+:::: {.columns}
+
+::: {.column width="50%"}
+
+### Standard Convolution
+
+$$\text{Conv}(C_{\text{in}}, C_{\text{out}}, k) \text{ has } C_{\text{in}} \times C_{\text{out}} \times k^2 \text{ params}$$
+
+Every input channel interacts with every output channel.
+
+### Depthwise Convolution
+
+$$\text{DWConv}(C, C, k, \text{groups}=C) \text{ has } C \times k^2 \text{ params}$$
+
+Each channel is convolved **independently** — no cross-channel interaction.
+
+### Pointwise Convolution
+
+$$\text{Conv}(C_{\text{in}}, C_{\text{out}}, 1) \text{ has } C_{\text{in}} \times C_{\text{out}} \text{ params}$$
+
+Pure channel mixing, no spatial mixing.
+
+:::
+
+::: {.column width="50%"}
+
+### Depthwise Separable = DW + PW
+
+Split a standard conv into two steps:
+
+1. **Depthwise**: spatial mixing per channel (cheap)
+2. **Pointwise**: channel mixing per position (rich)
+
+### Analogy to Transformers
+
+This decomposition mirrors the Transformer pattern:
+
+| Transformer | ConvNeXt |
+|-------------|----------|
+| Self-attention (spatial mixing) | Depthwise conv (spatial mixing) |
+| MLP (channel mixing) | Pointwise convs (channel mixing) |
+
+### Large Kernels
+
+With depthwise convolutions being cheap ($C \times k^2$ instead of $C^2 \times k^2$), we can afford **large kernels** (7×7 or even 11×11) without excessive parameters.
+
+:::
+
+::::
+
+## Step 4–6: Normalisation, Activation, Simplification
+
+### LayerNorm Instead of BatchNorm
+
+| | **BatchNorm** | **LayerNorm** |
+|---|-------------|--------------|
+| **Normalises over** | Batch + spatial dims | Feature dimension per sample |
+| **Depends on batch** | Yes (problematic for small batches) | No |
+| **Used in** | Traditional CNNs | Transformers |
+
+ConvNeXt applies LayerNorm in **channels-last** format: permute `(B, C, H, W)` → `(B, H, W, C)`, apply LayerNorm over `C`, permute back.
+
+### GELU Instead of ReLU
+
+$$\text{GELU}(x) = x \cdot \Phi(x) \approx x \cdot \sigma(1.702 \, x)$$
+
+Smoother than ReLU, with a probabilistic interpretation. Used in BERT, GPT, and ViT.
+
+### Fewer Layers
+
+Transformers use only **one** normalisation and **one** activation per sub-block. ConvNeXt follows suit — activation only between the two pointwise convolutions, norm only once.
+
+# Part 3: Building ConvNeXt from Scratch {background-color="#2c3e50" style="color: white;"}
+
+## The ConvNeXt Block {.smaller .scrollable}
+
+```{python}
+#| code-fold: show
+class ConvNeXtBlock(nn.Module):
+    """
+    ConvNeXt block: depthwise 7×7 → LayerNorm → expand 4× → GELU → shrink → residual.
+    """
+    def __init__(self, dim, expansion=4):
+        super().__init__()
+        hidden = dim * expansion
+        # Depthwise conv: spatial mixing per channel
+        self.dwconv = nn.Conv2d(dim, dim, kernel_size=7, padding=3, groups=dim)
+        # LayerNorm in channels-last format
+        self.norm = nn.LayerNorm(dim)
+        # Inverted bottleneck: expand then shrink
+        self.pwconv1 = nn.Linear(dim, hidden)   # pointwise expand
+        self.act = nn.GELU()
+        self.pwconv2 = nn.Linear(hidden, dim)    # pointwise shrink
+
+    def forward(self, x):
+        residual = x
+        x = self.dwconv(x)                        # (B, C, H, W)
+        x = x.permute(0, 2, 3, 1)                 # (B, H, W, C) for LayerNorm
+        x = self.norm(x)
+        x = self.pwconv1(x)                       # expand: C → 4C
+        x = self.act(x)
+        x = self.pwconv2(x)                       # shrink: 4C → C
+        x = x.permute(0, 3, 1, 2)                 # back to (B, C, H, W)
+        return x + residual                        # residual connection
+
+block = ConvNeXtBlock(dim=96)
+x = torch.randn(1, 96, 25, 25)
+out = block(x)
+params = sum(p.numel() for p in block.parameters())
+print(f"ConvNeXt Block:")
+print(f"  Input:      {x.shape}  (B, C, H, W)")
+print(f"  Output:     {out.shape}  (same shape — residual)")
+print(f"  Parameters: {params:,}")
+print(f"  DWConv 7×7: {96 * 7 * 7 + 96:,} params (cheap!)")
+print(f"  PW expand:  {96 * 384 + 384:,} params")
+print(f"  PW shrink:  {384 * 96 + 96:,} params")
+```
+
+## The Full ConvNeXt Architecture {.smaller .scrollable}
+
+```{python}
+#| code-fold: show
+model = SimpleConvNeXt(
+    img_size=100,
+    num_classes=10,
+    dims=(48, 96, 192),
+    depths=(2, 2, 2),
+    stem_patch=4,
+)
+
+total_params = sum(p.numel() for p in model.parameters())
+print(f"SimpleConvNeXt Architecture:")
+print(f"  Image size:     100×100")
+print(f"  Stem:           Conv2d(3, 48, k=4, s=4) → 25×25 feature map")
+print(f"  Stage 1:        2× ConvNeXtBlock(dim=48)  at 25×25")
+print(f"  Downsample:     LayerNorm → Conv2d(48→96, k=2, s=2) → 12×12")
+print(f"  Stage 2:        2× ConvNeXtBlock(dim=96)  at 12×12")
+print(f"  Downsample:     LayerNorm → Conv2d(96→192, k=2, s=2) → 6×6")
+print(f"  Stage 3:        2× ConvNeXtBlock(dim=192) at 6×6")
+print(f"  Head:           GlobalAvgPool → LayerNorm → Linear(192, 10)")
+print(f"  Total params:   {total_params:,}")
+
+dummy = torch.randn(2, 3, 100, 100)
+logits = model(dummy)
+print(f"\nForward pass:  input {dummy.shape} → logits {logits.shape}")
+```
+
+## ConvNeXt vs ResNet: Side by Side
+
+| | **ResNet Block** | **ConvNeXt Block** |
+|---|-----------------|-------------------|
+| **Spatial conv** | 3×3 standard conv | 7×7 depthwise conv |
+| **Channel mixing** | 1×1 conv (shrink) | Linear (expand 4×, then shrink) |
+| **Normalisation** | BatchNorm (×3) | LayerNorm (×1) |
+| **Activation** | ReLU (×3) | GELU (×1) |
+| **Bottleneck** | Shrink → work → expand | Work → expand → shrink |
+| **Residual** | Yes | Yes |
+
+### Key Takeaway
+
+ConvNeXt achieves transformer-level performance by:
+
+1. Separating spatial and channel mixing (like attention + MLP)
+2. Using larger receptive fields (7×7 depthwise)
+3. Adopting modern normalisation and activation
+4. Simplifying the block structure
+
+# Part 4: Training on Fruits-360 {background-color="#2c3e50" style="color: white;"}
+
+## The Fruits-360 Dataset
+
+:::: {.columns}
+
+::: {.column width="50%"}
+
+### Overview
+
+- **174,700** images across train + test
+- **251** fruit/vegetable classes
+- **100×100** pixels, white background
+- Clean, well-curated dataset
+
+### Why Fruits-360?
+
+- Small image size → fast training
+- Many classes → tests model capacity
+- Visually diverse → interesting feature patterns
+- Good for comparing architectures
+
+:::
+
+::: {.column width="50%"}
+
+```{python}
+#| fig-cap: "Sample Fruits-360 images from our training subset"
+dataset_viz = datasets.ImageFolder(
+    "data/Training",
+    transform=T.Compose([T.Resize((100, 100)), T.ToTensor()])
+)
+dataset_viz = _group_by_mapping(dataset_viz, CLASS_GROUPS)
+class_names = dataset_viz.classes
+
+fig, axes = plt.subplots(2, 5, figsize=(14, 6))
+shown_classes = set()
+idx = 0
+for ax in axes.flat:
+    while idx < len(dataset_viz):
+        img, label = dataset_viz[idx]
+        idx += 1
+        if label not in shown_classes or len(shown_classes) == len(class_names):
+            shown_classes.add(label)
+            ax.imshow(img.permute(1, 2, 0).numpy())
+            ax.set_title(class_names[label], fontsize=10)
+            ax.axis('off')
+            break
+fig.suptitle("Fruits-360 Training Subset (10 Grouped Classes)", fontsize=16)
+plt.tight_layout()
+plt.show()
+```
+
+:::
+
+::::
+
+## Training Setup
+
+### Architecture & Hyperparameters
+
+| Parameter | Value | Rationale |
+|-----------|-------|-----------|
+| Image size | 100×100 | Native Fruits-360 resolution |
+| Stem patch | 4×4, stride 4 | → 25×25 feature maps |
+| Stages | [48, 96, 192] channels | 3-stage hierarchy |
+| Depths | [2, 2, 2] blocks | 6 ConvNeXt blocks total |
+| Classes | 10 | Subset of Fruits-360 |
+| Batch size | 128 | Good GPU utilisation |
+| Loss | Cross-entropy | Standard classification |
+| Optimizer | AdamW | lr=1e-3, weight decay=0.05 |
+| Schedule | Cosine annealing | Smooth LR decay |
+| Epochs | 30 | Fast convergence on this dataset |
+
+### Training Objective
+
+Standard supervised classification: minimise cross-entropy loss between predicted logits and ground-truth class labels.
+
+## Training Results {.smaller .scrollable}
+
+![ConvNeXt training and validation accuracy](results_convnext/accuracy.png){width=90%}
+
+## Confusion Matrix {.smaller .scrollable}
+
+![Confusion matrix on Fruits-360 test set](results_convnext/confusion_matrix.png){width=80%}
+
+## Feature Visualisation {.smaller .scrollable}
+
+![Feature maps from different ConvNeXt stages](results_convnext/feature_maps.png){width=90%}
+
+::: {.notes}
+Early stages capture low-level features (edges, textures). Later stages capture high-level, class-specific patterns. This hierarchical feature extraction is a fundamental property of CNNs.
+:::
+
+# Part 5: Discussion {background-color="#2c3e50" style="color: white;"}
+
+## What We Learned
+
+### The ConvNeXt Recipe
+
+1. **Patchify stem**: replace the traditional stem with a non-overlapping strided convolution
+2. **Depthwise + pointwise**: separate spatial and channel mixing
+3. **Inverted bottleneck**: expand channels 4× in the MLP, not shrink
+4. **Large kernels**: 7×7 depthwise convolutions for wider receptive field
+5. **Modern normalisation**: LayerNorm over BatchNorm
+6. **Simpler blocks**: fewer activations and normalisation layers
+
+### Key Insight
+
+> The performance gap between CNNs and Transformers was largely due to **training strategies and design details**, not fundamental architectural superiority.
+
+## CNNs vs Transformers: A Fair Comparison
+
+| | **Modern CNN (ConvNeXt)** | **Vision Transformer** |
+|---|-------------------------|----------------------|
+| **Spatial mixing** | Depthwise conv (local, efficient) | Self-attention (global, quadratic) |
+| **Inductive bias** | Strong (locality, translation equiv.) | Weak (needs more data) |
+| **Small data** | Better (built-in priors) | Worse (needs pre-training) |
+| **Large data** | Competitive | Scales well |
+| **Simplicity** | Simpler (no attention) | More complex |
+| **Speed** | Generally faster | Slower for high-res |
+
+### The Verdict
+
+Modern CNNs and Transformers are **equally capable** when fairly compared. The choice often depends on the specific use case, data availability, and compute budget.
+
+## References & Further Reading
+
+### Foundational Papers
+
+1. He et al., **"Deep Residual Learning for Image Recognition"** (CVPR 2016)
+   — ResNet: the baseline that ConvNeXt modernises
+
+2. Liu et al., **"A ConvNet for the 2020s"** (CVPR 2022)
+   — ConvNeXt: modernising CNNs to match transformers
+
+3. Howard et al., **"MobileNets: Efficient Convolutional Neural Networks"** (2017)
+   — Depthwise separable convolutions for efficiency
+
+### Textbook
+
+4. Torralba, Isola & Freeman, **"Foundations of Computer Vision"** (MIT Press)
+   — Chapters on CNNs and modern architectures
+
+### Dataset
+
+5. Horea Mureşan & Mihai Oltean, **"Fruit Recognition from Images using Deep Learning"** (2018)
+   — Fruits-360 dataset
+
+## Questions? {.center}
+
+### Thank you!
+
+<br>
+
+#### Key Takeaways
+
+1. ConvNeXt modernises ResNet by borrowing transformer design principles
+2. **Depthwise separable convolutions** separate spatial and channel mixing
+3. **Inverted bottleneck** expands then shrinks channels (opposite of ResNet)
+4. **LayerNorm + GELU** replace BatchNorm + ReLU
+5. Modern CNNs match transformer performance at comparable scale
+
+<br>
+
+::: {.callout-tip}
+## Try it yourself!
+Run `python train_convnext.py --epochs 30` to train your own ConvNeXt on Fruits-360.
+:::

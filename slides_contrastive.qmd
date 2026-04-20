@@ -1,0 +1,638 @@
+---
+title: "Contrastive Learning: Self-Supervised Representations"
+subtitle: "Training ConvNeXt and ViT with SimCLR on Fruits-360"
+author: "Computer Vision Lecture"
+date: today
+format:
+  revealjs:
+    theme: default
+    slide-number: true
+    chalkboard: true
+    preview-links: auto
+    code-fold: true
+    code-tools: true
+    fig-align: center
+    transition: slide
+    width: 1600
+    height: 900
+    smaller: true
+    scrollable: true
+    footer: "Contrastive Learning | Foundations of Computer Vision"
+execute:
+  echo: true
+  warning: false
+jupyter: python3
+---
+
+```{python}
+#| echo: false
+#| output: false
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import matplotlib.pyplot as plt
+import numpy as np
+from pathlib import Path
+import sys
+sys.path.insert(0, '.')
+
+from train_contrastive import (
+    VisionTransformer,
+    SimpleConvNeXt,
+    NTXentLoss,
+    build_model,
+    get_eval_transform,
+    get_contrastive_transform,
+    extract_features,
+    get_attention_maps,
+    get_feature_maps,
+    _group_by_mapping,
+    CLASS_GROUPS,
+)
+from torchvision import datasets, transforms as T
+from torch.utils.data import DataLoader
+
+torch.manual_seed(42)
+np.random.seed(42)
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+```
+
+# Part 1: Representation Learning {background-color="#2c3e50" style="color: white;"}
+
+## Lecture Overview
+
+### What We'll Cover Today
+
+- **Representation Learning**: why learn features without labels?
+- **Autoencoders**: a first approach and its limitations
+- **Contrastive Learning**: the SimCLR framework
+- **InfoNCE Loss**: the mathematical foundation
+- **Alignment & Uniformity**: what makes good representations
+- **Dual-Backbone Training**: comparing ConvNeXt vs ViT for contrastive learning
+- **Evaluation**: linear probing, k-NN, t-SNE, attention maps
+
+### Learning Objectives
+
+1. Explain why self-supervised representations are useful
+2. Derive and implement the InfoNCE / NT-Xent loss
+3. Design augmentation pipelines that define invariances
+4. Train both ConvNeXt and ViT backbones with contrastive learning
+5. Evaluate and compare learned representations
+
+::: {.notes}
+This lecture builds on the CNN (ConvNeXt) and ViT lectures. We now use both architectures as backbones for self-supervised contrastive learning.
+:::
+
+## Representation Learning: Why?
+
+:::: {.columns}
+
+::: {.column width="50%"}
+
+### The Goal
+
+Learn a function $f: \mathbf{x} \mapsto \mathbf{z}$ that maps images to a **compact, useful** representation.
+
+### Good Representations Should:
+
+- **Compress**: discard irrelevant information (noise, exact pixel values)
+- **Preserve**: retain semantically meaningful structure
+- **Generalize**: be useful for **many** downstream tasks
+
+### Two Principles (Section 30.3)
+
+1. **Compression**: $\mathbf{z}$ should be lower-dimensional than $\mathbf{x}$
+2. **Prediction**: $\mathbf{z}$ should be predictive of useful properties
+
+:::
+
+::: {.column width="50%"}
+
+![Representation learning maps raw data to a simpler, more structured space (Torralba, Isola & Freeman, *Foundations of CV*, Fig 30.1)](images/representation_learning_rep_learning_schematic.png){width=85%}
+
+### Why Not Just Supervised Learning?
+
+- Labels are **expensive** to collect
+- Labels are **task-specific** (classification ≠ detection ≠ segmentation)
+- **Self-supervised** learning uses the data itself as supervision
+
+> Learn once, use everywhere.
+
+:::
+
+::::
+
+## Autoencoders: A First Approach
+
+:::: {.columns}
+
+::: {.column width="50%"}
+
+### Architecture
+
+- **Encoder** $f$: maps input to bottleneck $\mathbf{z} = f(\mathbf{x})$
+- **Decoder** $g$: reconstructs $\hat{\mathbf{x}} = g(\mathbf{z})$
+- Train to minimize: $\|\mathbf{x} - g(f(\mathbf{x}))\|^2$
+
+### Limitation
+
+- The representation is optimized for **pixel-level reconstruction**
+- Wastes capacity on irrelevant details (exact textures, noise)
+- Doesn't necessarily learn **semantic** features
+
+### We Need Something Better
+
+Instead of reconstructing pixels, let's learn representations where **similar images are close** and **dissimilar images are far**.
+
+:::
+
+::: {.column width="50%"}
+
+![Autoencoder architecture (Torralba, Isola & Freeman, *Foundations of CV*, Fig 30.2)](images/representation_learning_autoencoder_diagram.png){width=95%}
+
+:::
+
+::::
+
+# Part 2: Contrastive Learning {background-color="#2c3e50" style="color: white;"}
+
+## Contrastive Learning: Core Idea
+
+:::: {.columns}
+
+::: {.column width="50%"}
+
+### Core Idea
+
+Given an image $\mathbf{x}$:
+
+1. Create two **augmented views**: $\mathbf{x}^a, \mathbf{x}^b$
+2. Encode both: $\mathbf{z}^a = f(\mathbf{x}^a)$, $\mathbf{z}^b = f(\mathbf{x}^b)$
+3. **Pull together**: $\mathbf{z}^a$ and $\mathbf{z}^b$ should be similar (positive pair)
+4. **Push apart**: $\mathbf{z}^a$ and $\mathbf{z}^{\text{other}}$ should be dissimilar (negative pair)
+
+### Positive Pairs
+
+Two augmented views of the **same** image
+
+### Negative Pairs
+
+Views from **different** images in the batch
+
+:::
+
+::: {.column width="50%"}
+
+![Contrastive Learning (Torralba, Isola & Freeman, *Foundations of CV*, Fig 30.12)](images/representation_learning_contrastive_learning_diagram.png){width=95%}
+
+:::
+
+::::
+
+::: {.notes}
+The brilliance of contrastive learning is that augmentation defines what should be invariant. If we use color jitter, the representation becomes color-invariant. If we use random crops, it becomes location-invariant.
+:::
+
+## Contrastive Learning from Multiple Views
+
+:::: {.columns}
+
+::: {.column width="50%"}
+
+### Multi-View Learning
+
+Different "views" of the same data should produce **aligned** embeddings:
+
+- Color channels ↔ grayscale
+- Different camera angles
+- Different modalities (image + audio)
+- Augmented versions of same image
+
+### What Makes a Good View?
+
+- Views should share **semantic** content
+- Views should differ in **nuisance** factors
+- The representation learns to keep what's **shared** and discard what's **different**
+
+:::
+
+::: {.column width="50%"}
+
+![Contrastive learning from multiple views — e.g. color and grayscale channels (Torralba, Isola & Freeman, *Foundations of CV*, Fig 30.13)](images/representation_learning_contrastive_learning_colorization.png){width=95%}
+
+:::
+
+::::
+
+## The InfoNCE Loss {.smaller}
+
+### Formulation
+
+For anchor $\mathbf{x}$ with positive $\mathbf{x}^+$ and negatives $\{\mathbf{x}_i^-\}_{i=1}^{K}$:
+
+$$\mathcal{L} = -\log \frac{\exp\!\big(\text{sim}(f(\mathbf{x}), f(\mathbf{x}^+)) / \tau\big)}{\exp\!\big(\text{sim}(f(\mathbf{x}), f(\mathbf{x}^+)) / \tau\big) + \displaystyle\sum_{i=1}^{K} \exp\!\big(\text{sim}(f(\mathbf{x}), f(\mathbf{x}_i^-)) / \tau\big)}$$
+
+where $\text{sim}(\mathbf{u}, \mathbf{v}) = \frac{\mathbf{u}^\top \mathbf{v}}{\|\mathbf{u}\| \|\mathbf{v}\|}$ (cosine similarity) and $\tau$ is the **temperature**.
+
+:::: {.columns}
+
+::: {.column width="50%"}
+
+### Interpretation
+
+- Softmax over similarities → probability of picking the positive
+- Minimize loss = maximize probability of the correct match
+- Connected to **mutual information** estimation
+
+:::
+
+::: {.column width="50%"}
+
+### Temperature $\tau$
+
+- **Low $\tau$** → sharp distribution, hard negatives matter more
+- **High $\tau$** → smooth distribution, all negatives contribute
+- Typical: $\tau \in [0.05, 0.5]$
+
+:::
+
+::::
+
+## Alignment and Uniformity
+
+### Two Properties of Good Contrastive Representations
+
+:::: {.columns}
+
+::: {.column width="50%"}
+
+### Alignment
+
+Positive pairs should map to the **same point**:
+
+$$\ell_{\text{align}} = \mathbb{E}_{(\mathbf{x}, \mathbf{x}^+)} \left[\|f(\mathbf{x}) - f(\mathbf{x}^+)\|^2\right]$$
+
+- Measures how close positive pairs are
+- Drives invariance to augmentations
+
+:::
+
+::: {.column width="50%"}
+
+### Uniformity
+
+Embeddings should be **spread out** on the unit hypersphere:
+
+$$\ell_{\text{uniform}} = \log \, \mathbb{E}_{(\mathbf{x}, \mathbf{y})} \left[e^{-2\|f(\mathbf{x}) - f(\mathbf{y})\|^2}\right]$$
+
+- Prevents collapse (all points mapping to same vector)
+- Maximizes information in the representation
+
+:::
+
+::::
+
+### The Balance
+
+InfoNCE naturally optimizes **both** alignment and uniformity. Without the negative term, representations **collapse** to a constant.
+
+## Designing Invariances with Contrastive Learning
+
+![Choosing different augmentations controls which features the embedding captures — color-preserving augmentations learn color-sensitive embeddings; color-destroying augmentations learn shape-sensitive embeddings (Torralba, Isola & Freeman, *Foundations of CV*, Fig 30.14)](images/representation_learning_align_unif_results_shapes_dataset.png){width=80%}
+
+### The augmentation pipeline is the inductive bias of contrastive learning.
+
+## Data Augmentation for Contrastive Learning {.smaller}
+
+### The Augmentation Pipeline Defines the Invariances
+
+```{python}
+#| code-fold: show
+from torchvision import transforms
+
+contrastive_augmentation = transforms.Compose([
+    transforms.RandomResizedCrop(100, scale=(0.6, 1.0)),
+    transforms.RandomHorizontalFlip(p=0.5),
+    transforms.RandomApply([
+        transforms.ColorJitter(
+            brightness=0.4, contrast=0.4,
+            saturation=0.4, hue=0.1
+        )
+    ], p=0.8),
+    transforms.RandomGrayscale(p=0.2),
+    transforms.ToTensor(),
+    transforms.Normalize(mean=[0.485, 0.456, 0.406],
+                         std=[0.229, 0.224, 0.225]),
+])
+
+print("Contrastive augmentation pipeline:")
+for i, t in enumerate(contrastive_augmentation.transforms):
+    print(f"  {i+1}. {t.__class__.__name__}")
+```
+
+### Two Views, One Image
+
+For each image in the batch, apply this pipeline **twice** independently → two different views of the same image form a **positive pair**.
+
+# Part 3: The InfoNCE Loss — Implementation {background-color="#2c3e50" style="color: white;"}
+
+## InfoNCE / NT-Xent Loss {.smaller .scrollable}
+
+```{python}
+#| code-fold: show
+class InfoNCELoss(nn.Module):
+    def __init__(self, temperature=0.5):
+        super().__init__()
+        self.temperature = temperature
+
+    def forward(self, z1, z2):
+        z1 = F.normalize(z1, dim=1)
+        z2 = F.normalize(z2, dim=1)
+        B = z1.shape[0]
+
+        z = torch.cat([z1, z2], dim=0)                 # (2B, proj_dim)
+        sim = z @ z.T / self.temperature                # (2B, 2B)
+
+        mask = torch.eye(2 * B, device=z.device).bool()
+        sim.masked_fill_(mask, -1e9)                    # mask self-similarity
+
+        labels = torch.cat([                            # positive pair indices
+            torch.arange(B, 2 * B),
+            torch.arange(0, B)
+        ], dim=0).to(z.device)
+
+        loss = F.cross_entropy(sim, labels)
+        return loss
+
+criterion = InfoNCELoss(temperature=0.5)
+z1 = torch.randn(8, 128)
+z2 = torch.randn(8, 128)
+loss = criterion(z1, z2)
+print(f"InfoNCE loss with random embeddings: {loss.item():.4f}")
+print(f"Expected for random (≈ log(2B-1) = log(15)): {np.log(15):.4f}")
+```
+
+## Training Loop Overview {.smaller}
+
+```{python}
+#| code-fold: show
+#| eval: false
+# Pseudocode for the contrastive training loop
+def train_one_epoch(model, dataloader, optimizer, criterion, augment):
+    model.train()
+    total_loss = 0
+    for images, _ in dataloader:  # labels ignored in contrastive learning!
+        view1 = augment(images)
+        view2 = augment(images)
+
+        z1 = model(view1)      # encode + project view 1
+        z2 = model(view2)      # encode + project view 2
+
+        loss = criterion(z1, z2)
+
+        optimizer.zero_grad()
+        loss.backward()
+        optimizer.step()
+
+        total_loss += loss.item()
+    return total_loss / len(dataloader)
+```
+
+### Key Points
+
+- Labels are **never used** during training — purely self-supervised
+- The only supervision signal comes from augmented views of the same image
+- Batch size matters: more images = more negatives = better gradients
+
+# Part 4: Dual-Backbone Training {background-color="#2c3e50" style="color: white;"}
+
+## Two Backbones, One Framework
+
+### ConvNeXt vs ViT for Contrastive Learning
+
+:::: {.columns}
+
+::: {.column width="50%"}
+
+### ConvNeXt Backbone
+
+```
+Image → Patchify stem
+      → Stage 1: ConvNeXt blocks
+      → Downsample
+      → Stage 2: ConvNeXt blocks
+      → Downsample
+      → Stage 3: ConvNeXt blocks
+      → Global Avg Pool
+      → Projection Head → z
+```
+
+- **Local** spatial mixing via depthwise convolutions
+- **Hierarchical** feature extraction
+- Strong inductive bias (locality, translation equivariance)
+
+:::
+
+::: {.column width="50%"}
+
+### ViT Backbone
+
+```
+Image → Patch Embedding
+      → [CLS] token + Positional Encoding
+      → Transformer Block × N
+      → LayerNorm
+      → CLS token
+      → Projection Head → z
+```
+
+- **Global** spatial mixing via self-attention
+- **Flat** processing (single resolution)
+- Weak inductive bias (learned from data)
+
+:::
+
+::::
+
+### Same Contrastive Objective
+
+Both backbones are trained with **identical** SimCLR setup: same augmentation pipeline, same NT-Xent loss, same projection head design. The only difference is the feature extractor.
+
+## Training Setup
+
+### Shared Hyperparameters
+
+| Parameter | Value |
+|-----------|-------|
+| Dataset | Fruits-360, 10-class subset |
+| Augmentation | SimCLR (crop, flip, color jitter, grayscale) |
+| Loss | NT-Xent, temperature = 0.5 |
+| Optimizer | Adam, lr = 3e-4 |
+| Schedule | Cosine annealing |
+| Batch size | 128 |
+| Projection dim | 128 |
+| Epochs | 50 |
+
+### Architecture-Specific Settings
+
+| | **ConvNeXt** | **ViT** |
+|---|-------------|---------|
+| Feature dim | 192 (last stage) | 256 (embed dim) |
+| Params | ~500K | ~5M |
+| Spatial mixing | Depthwise 7×7 conv | Self-attention |
+| Structure | 3 stages [48, 96, 192] | 6 transformer blocks |
+
+```bash
+# Train both backbones:
+python train_contrastive.py --backbone convnext --epochs 50
+python train_contrastive.py --backbone vit --epochs 50
+```
+
+## Training Loss Comparison {.smaller .scrollable}
+
+![Training loss curves — ConvNeXt vs ViT contrastive learning](results_contrastive/training_loss_comparison.png){width=90%}
+
+# Part 5: Evaluating Representations {background-color="#2c3e50" style="color: white;"}
+
+## Evaluation Strategy
+
+### How Do We Evaluate Without Labels During Training?
+
+Since contrastive learning doesn't use labels, we evaluate the **quality of learned representations** through downstream tasks:
+
+1. **Linear Probing**: freeze encoder, train a linear classifier on features
+2. **k-NN Classification**: non-parametric — just nearest neighbour lookup
+3. **t-SNE Visualization**: do features cluster by class?
+4. **Attention Maps** (ViT): where does the model look?
+5. **Feature Maps** (ConvNeXt): what patterns do different stages detect?
+6. **Cosine Similarity**: are same-class embeddings closer than different-class?
+
+## t-SNE: Feature Space Comparison {.smaller .scrollable}
+
+![t-SNE visualisation comparing ConvNeXt and ViT contrastive features](results_contrastive/tsne_comparison.png){width=90%}
+
+::: {.notes}
+Both models should produce clearly separated clusters, but the shape and tightness may differ. ViT features tend to be more uniformly distributed on the hypersphere due to the global attention mechanism.
+:::
+
+## Linear Probing & k-NN {.smaller .scrollable}
+
+![Linear probe and k-NN accuracy — ConvNeXt vs ViT](results_contrastive/accuracy_comparison.png){width=90%}
+
+### Interpretation
+
+- **Linear probing** trains a linear classifier on **frozen** features
+- **k-NN** uses no training — pure nearest neighbour lookup
+- High accuracy → the features are **linearly separable** → good representation
+- Comparing both backbones reveals which learns more discriminative features
+
+## Attention Maps vs Feature Maps {.smaller .scrollable}
+
+![ViT attention maps (top) and ConvNeXt feature maps (bottom) on the same images](results_contrastive/attention_vs_features.png){width=90%}
+
+### What to Look For
+
+- **ViT attention**: CLS token focuses on semantically relevant patches (the fruit, not the background)
+- **ConvNeXt features**: later stages show class-specific activation patterns, earlier stages show edges and textures
+
+## Embedding Space Analysis {.smaller .scrollable}
+
+![Cosine similarity distributions for ConvNeXt and ViT contrastive models](results_contrastive/cosine_similarity_comparison.png){width=90%}
+
+### Good Separation =
+
+- Same-class cosine similarity **high** (close to 1)
+- Different-class cosine similarity **low** (close to 0 or negative)
+- Clear gap between the two distributions
+
+# Part 6: Discussion & Conclusion {background-color="#2c3e50" style="color: white;"}
+
+## What We Learned
+
+### Contrastive Learning
+
+- Learn representations by **pulling together** augmented views of the same image and **pushing apart** different images
+- InfoNCE loss provides a principled objective connected to mutual information
+- Good representations exhibit **alignment** (positive pairs close) and **uniformity** (spread on hypersphere)
+- No labels needed — the augmentation pipeline defines the invariances
+
+### ConvNeXt vs ViT as Backbones
+
+- Both architectures can learn useful contrastive representations
+- **ConvNeXt**: strong locality bias, hierarchical features, efficient
+- **ViT**: global attention, flat processing, learns spatial structure from data
+- The **same framework** (SimCLR) works with fundamentally different architectures
+
+### Key Insight
+
+> Contrastive learning is **architecture-agnostic**: the self-supervised objective works with any differentiable encoder.
+
+## Supervised vs Self-Supervised
+
+| | **Supervised Classification** | **Contrastive Learning** |
+|---|-----|------|
+| **Labels needed** | Yes (expensive) | No |
+| **Training signal** | Cross-entropy on class labels | NT-Xent on augmented views |
+| **Output** | Task-specific logits | General-purpose features |
+| **Transfer** | Limited (task-specific head) | Excellent (universal features) |
+| **Augmentation role** | Regularisation | Defines invariances |
+| **Evaluation** | Direct accuracy | Linear probe, k-NN, etc. |
+
+### When to Use Which?
+
+- **Supervised**: when you have abundant labels and a single target task
+- **Contrastive**: when labels are scarce, or you need features for multiple tasks
+
+## References & Further Reading
+
+### Foundational Papers
+
+1. Chen et al., **"A Simple Framework for Contrastive Learning of Visual Representations"** (ICML 2020)
+   — SimCLR: the contrastive learning framework used in this lecture
+
+2. Wang & Isola, **"Understanding Contrastive Representation Learning through Alignment and Uniformity"** (ICML 2020)
+   — Alignment and uniformity as fundamental properties
+
+3. Oord et al., **"Representation Learning with Contrastive Predictive Coding"** (2018)
+   — InfoNCE loss
+
+### Textbook
+
+4. Torralba, Isola & Freeman, **"Foundations of Computer Vision"** (MIT Press)
+   — Chapter 30: Representation Learning
+
+### Architecture References
+
+5. Liu et al., "A ConvNet for the 2020s" (CVPR 2022) — ConvNeXt
+6. Dosovitskiy et al., "An Image Is Worth 16×16 Words" (ICLR 2021) — ViT
+
+### Dataset
+
+7. Horea Mureşan & Mihai Oltean, **"Fruit Recognition from Images using Deep Learning"** (2018)
+   — Fruits-360 dataset
+
+## Questions? {.center}
+
+### Thank you!
+
+<br>
+
+#### Key Takeaways
+
+1. Contrastive learning produces **general-purpose features** without labels
+2. **InfoNCE / NT-Xent** loss maximises similarity of positive pairs while repelling negatives
+3. The **augmentation pipeline** defines what invariances the model learns
+4. Both **ConvNeXt** and **ViT** serve as effective contrastive backbones
+5. Evaluation via **linear probing** and **k-NN** reveals representation quality
+
+<br>
+
+::: {.callout-tip}
+## Try it yourself!
+Train both backbones and compare:
+
+```bash
+python train_contrastive.py --backbone convnext --epochs 50
+python train_contrastive.py --backbone vit --epochs 50
+```
+:::
